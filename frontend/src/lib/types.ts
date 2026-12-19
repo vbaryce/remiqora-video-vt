@@ -62,6 +62,8 @@ export interface Sys {
   llm: string | null
   procs: Record<string, number | null>
   vram_by: { key: string; gb: number }[]
+  commit?: { limit: number; avail: number; used?: number; pagefile: number } | null   // plan P4: RAM + page file
+  pause?: { remaining: number; rest: number; manual: number; night: number; manual_choices: number[]; from: string; to: string }   // plan P5
 }
 export interface LlmModel { id: string; name: string; size_gb: number; vision: boolean }
 export interface LlmList { models: LlmModel[]; default: string | null; server_ok: boolean; deploying?: string[] }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,9 @@ NUMBERS: dict[str, tuple[type, float, float]] = {"KREA_STEPS": (int, 1, 30), "FL
 # "sdpa" | "ck" (the page shows it as a switch: on = "ck"); the saved value wins over .env, which wins over the default
 SWITCHES: dict[str, tuple[Any, Any]] = {"H3_TE_AHEAD": (False, True), "COMFY_ATTENTION": ("sdpa", "ck")}
 PROFILE = ("OFFLOAD_MODE", "WRITER_DEVICE", "VRAM_BUDGET_GB", "TEXT_ENCODER_DEVICE")   # the memory profile of plan P1 / P2 (app/memory.py)
-KEYS = (*NAMES, *FOLDERS, *PATHS, *COMMANDS, "LLM_CTX", "GEN_PAUSE", *PROFILE, *NUMBERS, *SWITCHES)
+QUIET = ("PAUSE_FROM", "PAUSE_TO")   # quiet hours of the pause scheduler (plan P5): HH:MM, empty = off
+KEYS = (*NAMES, *FOLDERS, *PATHS, *COMMANDS, "LLM_CTX", "GEN_PAUSE", *QUIET, *PROFILE, *NUMBERS, *SWITCHES)
+_HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 ENGINE_KEYS = {"H3_MODEL_ROOTS", "LORA_DIRS", "KREA_LORA_DIRS", "LTX23_LORA_DIRS", "LTX25_LORA_DIRS", "WAN_LORA_DIRS", "FLUX2_LORA_DIRS", "H3_REF_DIR", "COMFY_DIR", "COMFY_PYTHON", "COMFY_ATTENTION", "OFFLOAD_MODE", "VRAM_BUDGET_GB"}   # the worker reads them at start
 DEFAULTS = {k: getattr(config, k) for k in KEYS}   # .env or built-in, before settings.json
 
@@ -66,6 +69,14 @@ def _value(key: str, v: Any) -> Any:
         if x not in config.GEN_PAUSE_CHOICES:
             raise ValueError(i18n.L("Пауза: ", "Pause: ") + ", ".join(map(str, config.GEN_PAUSE_CHOICES)))
         return x
+    if key in QUIET:
+        s = str(v or "").strip()
+        if not s:
+            return ""
+        m = _HHMM.fullmatch(s)
+        if not m:
+            raise ValueError(i18n.L("Тихие часы: ЧЧ:ММ (например 23:00)", "Quiet hours: HH:MM (for example 23:00)"))
+        return f"{int(m.group(1)):02d}:{m.group(2)}"
     if key == "OFFLOAD_MODE":
         s = str(v or "").strip().lower()
         if s not in memory.OFFLOAD_MODES:
@@ -134,7 +145,7 @@ def update(patch: dict) -> list[str]:
     for k, v in patch.items():
         if k not in KEYS:
             raise ValueError(i18n.L(f"Неизвестная настройка: {k}", f"Unknown setting: {k}"))
-        if (k in FOLDERS or k in PATHS or k in COMMANDS or k in NUMBERS or k in SWITCHES or k in PROFILE) and _empty(v):   # empty: back to .env or the default
+        if (k in FOLDERS or k in PATHS or k in COMMANDS or k in NUMBERS or k in SWITCHES or k in PROFILE or k in QUIET) and _empty(v):   # empty: back to .env or the default
             reset.append(k)
         else:
             clean[k] = _value(k, v)

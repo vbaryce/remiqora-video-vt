@@ -158,6 +158,13 @@ onUnmounted(() => clearTimeout(timer))
               <option v-for="s in pause.choices" :key="s" :value="s">{{ fmtPause(s) }}</option></select></label>
           <span class="muted small">{{ t('settings.pauseNote') }}</span>
         </div>
+        <div v-if="pause" class="row2">
+          <label class="stack"><span class="lbl">{{ t('settings.quietFrom') }}</span>
+            <input class="field-in" type="text" inputmode="numeric" maxlength="5" placeholder="23:00" :value="pause.from" @change="setting({ PAUSE_FROM: val($event) })"></label>
+          <label class="stack"><span class="lbl">{{ t('settings.quietTo') }}</span>
+            <input class="field-in" type="text" inputmode="numeric" maxlength="5" placeholder="07:00" :value="pause.to" @change="setting({ PAUSE_TO: val($event) })"></label>
+        </div>
+        <p v-if="pause" class="muted small">{{ t('settings.quietNote') }}</p>
       </section>
 
       <!-- Папки и инструменты -->

@@ -22,7 +22,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 
 from . import config, settings  # settings first: data/settings.json goes on top of .env before anything reads config
-from . import actors_api, autopilot, beat_clip, clip_api, story, console, looks, downloads, edit, graph, graph_api, h3_licence, i18n, jobs, lora_prefs, models_page, music, picture, post, projects, render, sysinfo, timings, v2v, videomodels
+from . import actors_api, autopilot, beat_clip, clip_api, story, console, looks, downloads, edit, graph, graph_api, h3_licence, i18n, jobs, lora_prefs, models_page, music, pauses, picture, post, projects, render, sysinfo, timings, v2v, videomodels
 from .engine import graphs
 from .engine.comfy import COMFY, EngineError
 from .cloud import api as cloud_api, manager as cloud_manager
@@ -196,14 +196,16 @@ def system_state():
         return {"ram": None, "vram": cloud_manager.vram(cloud.get("pod")) if cloud["mode"] == "cloud" else None, "engine_ram": None,
                 "engine": COMFY.state(), "busy": jobs.busy(), "where": cloud["mode"],
                 "engine_model": videomodels.card(getattr(COMFY, "model", "h3")).short if COMFY.warm else None,
-                "llm": llm.SERVER.model.name if llm.SERVER.pid and llm.SERVER.model else None, "procs": {}, "vram_by": []}
+                "llm": llm.SERVER.model.name if llm.SERVER.pid and llm.SERVER.model else None, "procs": {}, "vram_by": [],
+                "commit": None, "pause": pauses.state()}
     card = sysinfo.vram()
     return {"ram": sysinfo.ram(), "vram": card, "engine_ram": sysinfo.process_ram(engine),
             "engine": COMFY.state(), "busy": jobs.busy(), "where": "local",
             "engine_model": videomodels.card(getattr(COMFY, "model", "h3")).short if COMFY.warm else None,   # whose weights sit in memory
             "llm": llm.SERVER.model.name if llm.SERVER.pid and llm.SERVER.model else None,
             "procs": {k: sysinfo.process_ram(pid) for k, pid in pids.items()},   # RAM, GB
-            "vram_by": sysinfo.vram_holders(pids, card["used"] if card else None)}
+            "vram_by": sysinfo.vram_holders(pids, card["used"] if card else None),
+            "commit": sysinfo.commit(), "pause": pauses.state()}   # plan P4/P5: commit + page file, the pause in force
 
 
 @app.post("/api/engine/free")
@@ -1910,6 +1912,35 @@ def cancel_all():
         if j.status in ("queued", "running"):
             jobs.cancel(j.id)
     return {"ok": True}
+
+
+class PauseRequest(BaseModel):
+    seconds: int = 0
+
+
+@app.post("/api/pause")
+def pause_start(body: PauseRequest):
+    """A pause asked from the status bar (plan P5): the next generation waits `seconds` (one of MANUAL_PAUSE_CHOICES);
+    0 cancels it."""
+    if body.seconds and body.seconds not in config.MANUAL_PAUSE_CHOICES:
+        raise HTTPException(400, i18n.L("Пауза: ", "Pause: ") + ", ".join(map(str, config.MANUAL_PAUSE_CHOICES)))
+    pauses.start_manual(body.seconds)
+    return pauses.state()
+
+
+@app.post("/api/pause/skip")
+def pause_skip():
+    """«Passer la pause» with nothing waiting: drops the pause asked from the status bar."""
+    pauses.skip_manual()
+    return pauses.state()
+
+
+@app.post("/api/jobs/{job_id}/skip-pause")
+def skip_job_pause(job_id: str):
+    """«Passer la pause» while a job waits it (GEN_PAUSE, the quiet hours or the manual pause)."""
+    if job_id not in jobs.JOBS:
+        raise HTTPException(404, i18n.L("Нет такой задачи", "No such job"))
+    return {"ok": True, "skipped": pauses.skip(job_id)}
 
 
 @app.get("/api/videos")

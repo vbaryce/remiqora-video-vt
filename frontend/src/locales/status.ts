@@ -20,6 +20,10 @@ export default {
     queue: 'В очереди', unqueue: 'Убрать из очереди', memory: 'Память', ram: 'Оперативная память', holds: '{name} держит',
     vram: 'Видеопамять', gpuLoad: 'загрузка видеокарты {n}%', llmLoaded: 'Сценарист загружен: {name}', llmUnloaded: 'Сценарист выгружен',
     ramShort: 'ОЗУ', vramShort: 'Видео', vramCloud: 'Видео ☁',
+    skipPause: 'Пропустить паузу', pause: 'Пауза', pauseFor: 'пауза {n} мин', pauseIdle: 'пауза {s} с',
+    pauseHint: 'Следующая генерация подождёт; очередь и серия тоже. Пауза из шапки действует один раз.',
+    pauseLeft: 'ещё {s}', pauseManual: 'вы включили', pauseNight: 'тихие часы {from}–{to}', pauseRest: 'отдых после сцены',
+    commit: 'Память с подкачкой', pagefile: 'файл подкачки',
   },
   en: {
     holder: { engine: 'Video model', llm: 'Writer (llama-server)', backend: 'Remiqora Video', other: 'Other programs (browser, Windows)' },
@@ -41,5 +45,9 @@ export default {
     queue: 'Queue', unqueue: 'Remove from the queue', memory: 'Memory', ram: 'RAM', holds: '{name} holds',
     vram: 'VRAM', gpuLoad: 'GPU load {n}%', llmLoaded: 'Writer loaded: {name}', llmUnloaded: 'Writer unloaded',
     ramShort: 'RAM', vramShort: 'VRAM', vramCloud: 'Video ☁',
+    skipPause: 'Skip the pause', pause: 'Pause', pauseFor: 'pause {n} min', pauseIdle: 'pause {s} s',
+    pauseHint: 'The next generation waits; the queue and a series too. A pause from the header is used once.',
+    pauseLeft: '{s} left', pauseManual: 'set by you', pauseNight: 'quiet hours {from}–{to}', pauseRest: 'rest after a scene',
+    commit: 'Commit (RAM + page file)', pagefile: 'page file',
   },
 }

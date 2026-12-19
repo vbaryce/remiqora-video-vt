@@ -32,6 +32,7 @@ from . import checks, config, i18n, jobs, music, post, projects, timings, videom
 from . import loras as lora_lib
 from .engine import graphs
 from .engine.comfy import EngineError
+from .engine.errors import OutOfMemory
 from .planner import model_prompts, prompts
 
 EDGE = 0.03   # the sound's fade at a join of the graph's «Склейка», against clicks (edit.EDGE)
@@ -838,7 +839,8 @@ async def shoot_scene(job: jobs.Job, pid: str, shots_dir: Path, prompt: str, kin
     cropped to the frame - on its face when it has one (start_crop: ID-LoRA takes the face from that frame).
     on_start(key) is called right before the engine starts - not for a cached shot; `label`
     names the shot in errors («Сцена 3»).
-    -> {key, mp4, png, cached, seconds}. The storyboard (run) and the graph (phase 9) both shoot through here.
+    -> {key, mp4, png, cached, seconds} (+ `draft`: true when a final shot was lowered to draft after an out-of-memory,
+    plan P4). The storyboard (run) and the graph (phase 9) both shoot through here.
     `model` (phase 10): the video model; its prompt is rewritten for it here. `track` (LTX 2.3): the picture is made
     to that file's piece from `track_start`. An imported model (videomodels.shooter) gives its shot when there is one;
     otherwise its own model shoots - `model` in the result says whose shot it is. `old_prompt`: the prompt the scene
@@ -916,8 +918,20 @@ async def shoot_scene(job: jobs.Job, pid: str, shots_dir: Path, prompt: str, kin
         vname = f"h3s_{pid}_voice{Path(ref['voice']).suffix}"
         shutil.copyfile(ref["voice"], config.COMFY_INPUT / vname)
         voice = {**ref, "voice": vname}
-    out_mp4, out_png = await jobs.shoot(job, videomodels.adapt(card, prompt), w, h, length, seed, loras, first, f"h3studio/{pid}/{key}",
-                                        quality, ref_names, card.id, tname, track_start, voice, last, aname, audio_from)
+    try:
+        out_mp4, out_png = await jobs.shoot(job, videomodels.adapt(card, prompt), w, h, length, seed, loras, first, f"h3studio/{pid}/{key}",
+                                            quality, ref_names, card.id, tname, track_start, voice, last, aname, audio_from)
+    except OutOfMemory:
+        # plan P4: a final shot that doesn't fit after free() and a retry is shot once more at draft quality - its own
+        # frame and key (the storyboard keeps that take as it is, and the journal shows the draft row next to the
+        # failed final one)
+        if quality == "draft":
+            raise
+        dw, dh = videomodels.size(card, w / h, "draft")
+        r = await shoot_scene(job, pid, shots_dir, prompt, kind, seed, dw, dh, length, loras, start, refs, "draft",
+                              on_start, label, model, track, track_start, old_prompt, ref, end, ahead, audio, audio_from,
+                              defer_silence)
+        return {**r, "draft": True} if r else r
     if not out_png:
         raise EngineError(i18n.L(f"{label}: нет последнего кадра — цепочку не продолжить",
                                  f"{label}: no last frame, the chain cannot go on"))

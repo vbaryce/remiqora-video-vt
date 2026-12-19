@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, Optional
 from . import config, timings
 from .engine import graphs
 from .engine.comfy import COMFY, EngineError, Interrupted, output_files
+from .engine.errors import OutOfMemory
 from .llm import client as llm
 from . import loras as lora_lib
 from . import console, i18n
@@ -169,15 +170,35 @@ async def worker_for(job: Job, model: str) -> None:
         job.phase = "starting"   # a weights folder appeared, the attention switch or the memory profile changed: a new process
         await COMFY.stop()
         await COMFY.ensure()
+    # plan P4: proactive restart of the local worker before a generation:
+    # - a cold worker (no model in memory: after free(), the pause, the encoder pass ahead) that still holds RAM or video
+    #   memory beyond its share (torch's arenas, fragmentation) gets a fresh process before loading into it;
+    # - a low/cpu profile whose card is nearly full before a scene (nvidia-smi free/total): reclaim it once per process.
+    # The high profile keeps its old rules (a restart only on a model change or a profile change).
+    if config.ENGINE == "local" and COMFY.pid:
+        prof = memory.profile()
+        if not getattr(COMFY, "warm", False):
+            if _stale_reason(prof):
+                job.phase = "starting"
+                await COMFY.stop()
+                await COMFY.ensure()
+        elif (getattr(COMFY, "model", "h3") == model and prof.get("offload") != "high"
+              and not getattr(COMFY, "reclaimed", False) and memory.vram_low(sysinfo.vram(force=True))):
+            job.phase = "starting"
+            await COMFY.free()
+            await COMFY.stop()
+            await COMFY.ensure()
+            COMFY.reclaimed = True
     if getattr(COMFY, "model", "h3") != model:
         if COMFY.warm:
             job.phase = "loading"
             await COMFY.free()   # another model is in memory: out with it first
-            if _worker_bloated():
-                job.phase = "starting"   # what free() left still fills the RAM: a fresh process instead
+            if _stale_reason():
+                job.phase = "starting"   # what free() left still fills the RAM or the card: a fresh process instead
                 await COMFY.stop()
                 await COMFY.ensure()
         COMFY.model = model
+        COMFY.reclaimed = False
     if config.ENGINE == "local" and not getattr(COMFY, "warm", False):
         await _guard_load(job, model)   # the weights are about to load: room on the card and in the commit (plan P2)
 
@@ -258,9 +279,47 @@ def _worker_bloated() -> bool:
     return bool(held and ram and held > ram["total"] * memory.worker_ram_share(ram["total"]))
 
 
+def _stale_reason(prof: Optional[dict] = None) -> Optional[str]:
+    """A cold local worker (no model in memory: after free(), a pause, the encoder pass ahead) still holding more RAM
+    than its share or video memory after unloading: why it is restarted before loading (plan P4; memory.worker_stale).
+    None: it may load, or the worker isn't local / isn't running."""
+    if config.ENGINE != "local" or not COMFY.pid:
+        return None
+    from . import memory, sysinfo
+    pid = COMFY.stats_pid
+    per = sysinfo.gpu_processes()
+    b = per.get(pid) if per and pid else None
+    return memory.worker_stale(prof, sysinfo.ram(), sysinfo.process_ram(pid), sysinfo.vram(force=True),
+                               round(b / sysinfo.GB, 2) if b is not None else None)
+
+
 def _worker_died() -> bool:
     """The local worker's process is gone (a crash, not a scene's error): a retry starts it again."""
     return config.ENGINE != "remote" and COMFY.proc is not None and COMFY.pid is None
+
+
+def _is_oom(message: str) -> bool:
+    """The error reads like an out-of-memory of the worker: torch's CUDA out of memory, ComfyUI's allocation message, or
+    Windows' page file too small (the commit is short)."""
+    e = message.lower()
+    return any(x in e for x in ("out of memory", "outofmemory", "allocation on device", "paging file is too small"))
+
+
+def _oom_error(model: str, quality: str) -> OutOfMemory:
+    """The clear message when a scene doesn't fit even after free() and a retry: what to close or change. A final shot
+    is shot once more at draft quality before this (render.shoot_scene): `quality` "draft" here says so."""
+    what = _model_name(model)
+    if quality == "draft":
+        text = i18n.L(
+            f"Не хватает видеопамяти для {what}: сцена не поместилась даже в черновике, хотя память освобождена. Закройте другие программы (браузер, игры) или увеличьте файл подкачки Windows и повторите.",
+            f"Not enough video memory for {what}: the scene did not fit even at draft quality, though the memory was freed. Close other programs (a browser, games) or make the Windows page file larger, then try again.")
+    else:
+        text = i18n.L(
+            f"Не хватает видеопамяти для {what}: сцена не поместилась, хотя память освобождена. Закройте другие программы (браузер, игры) или снизьте качество до черновика и повторите.",
+            f"Not enough video memory for {what}: the scene did not fit, though the memory was freed. Close other programs (a browser, games) or lower the quality to draft and try again.")
+    from .engine.worker import low_ram
+    hint = low_ram().strip()
+    return OutOfMemory(text + ("\n" + hint if hint else ""))
 
 
 def scene_graph(model: str, prompt: str, width: int, height: int, length: int, seed: int, prefix: str,
@@ -300,6 +359,10 @@ async def shoot(job: Job, prompt: str, width: int, height: int, length: int, see
     phase_of = graphs.phase_of if h3 else other_graphs.phase_of
     samplers = (graphs.SAMPLE,) if h3 else other_graphs.SAMPLERS
     done_before = {"n": 0}   # LTX: the second stage's steps go on from the first's
+    # plan P4: the scene's journal line (seconds, peaks of the video memory and of the worker's RAM, memory profile, cold
+    # or warm) and the out-of-memory cascade: free() -> retry (a worker that still holds RAM / the card gets a fresh
+    # process) -> OutOfMemory, which render.shoot_scene catches to shoot a final scene once more at draft quality ->
+    # the clear message (_oom_error). The peaks are sampled while the graph runs (timings.watch_peaks).
     # until the sampler reports its first step the worker is mostly loading weights: ComfyUI loads a model when a node
     # first needs it (the cloud's first scene: ~3 min from the network volume), and a 24 GB card swaps the text
     # encoder and the model every scene. A warm local card does not wait there, so it keeps its phases.
@@ -330,28 +393,63 @@ async def shoot(job: Job, prompt: str, width: int, height: int, length: int, see
     graph = scene_graph(card.id, prompt, width, height, length, seed, prefix, names, first_frame, ref_images, track, track_start, idv, last_frame, audio, audio_from)
     if h3 and KEPT and (k := graphs.te_key(graph)) in KEPT:
         graphs.use_kept(graph, k)   # its prompt was encoded ahead (encode_ahead): the TE isn't loaded for it
+    peaks: dict = {"vram": None, "ram": None}
+    stop_sampling = asyncio.Event()
+    sampling = asyncio.create_task(timings.watch_peaks(peaks, stop_sampling,
+                                                       (lambda: COMFY.stats_pid) if config.ENGINE == "local" else None))
+    retries, oom_tried, died_tried = 0, False, False
     try:
-        files = output_files(await COMFY.run(graph, on_node, on_progress))
-    except Interrupted:
-        raise
-    except EngineError as e:
-        # out of video memory after several scenes (a 24 GB cloud card, 2026-11-01: the 5th scene of a run): the
-        # memory is fragmented or a model stayed in - everything out and the same scene once more
-        if "out of memory" in str(e).lower():
-            job.phase = "loading"
-            await COMFY.free()
-        # the local worker died (2026-11-04, four times in a night: an access violation in torch reading the LTX 2.3
-        # text encoder into a worker that held 40+ GB of RAM): run() starts a fresh one, the same scene once more
-        elif not _worker_died():
-            raise
-        else:
-            job.phase = "starting"
-        files = output_files(await COMFY.run(graph, on_node, on_progress))
+        while True:
+            try:
+                files = output_files(await COMFY.run(graph, on_node, on_progress))
+                break
+            except Interrupted:
+                raise
+            except EngineError as e:
+                if _is_oom(str(e)):
+                    if not oom_tried:
+                        # out of video memory after several scenes (a 24 GB cloud card, 2026-11-01: the 5th scene of a
+                        # run) or at the load: everything out; a worker that still holds RAM or the card after free()
+                        # gets a fresh process; then the same scene once more
+                        oom_tried = True
+                        retries += 1
+                        job.phase = "loading"
+                        await COMFY.free()
+                        if _stale_reason():
+                            job.phase = "starting"
+                            await COMFY.stop()
+                            await COMFY.ensure()
+                        continue
+                    # still out of memory after free() and a retry: the journal gets the failed scene, the caller a
+                    # clear message (render.shoot_scene shoots a final scene again at draft quality)
+                    timings.log_scene({"t": int(time.time()), "ok": False, "job": job.id, "model": card.id,
+                                       "q": quality, "w": width, "h": height, "frames": length, "loras": len(loras),
+                                       "s": round(time.time() - t0, 2), "cold": cold, "mode": timings.scene_mode(),
+                                       "vram": peaks["vram"], "ram": peaks["ram"], "retries": retries,
+                                       "error": str(e).splitlines()[0][:200]})
+                    raise _oom_error(card.id, quality) from e
+                # the local worker died (2026-11-04, four times in a night: an access violation in torch reading the
+                # LTX 2.3 text encoder into a worker that held 40+ GB of RAM): run() starts a fresh one, the same scene
+                # once more
+                if not _worker_died() or died_tried:
+                    raise
+                died_tried = True
+                retries += 1
+                job.phase = "starting"
+                continue
+    finally:
+        stop_sampling.set()
+        try:
+            await sampling
+        except (asyncio.CancelledError, Exception):
+            pass
     mp4 = next((f for f in files if f.endswith(".mp4")), None)
     if not mp4:
         raise EngineError(i18n.L("ComfyUI закончил без mp4", "ComfyUI finished without an mp4"))
     COMFY.warm = True
-    timings.record(videomodels.timing_key(card, quality, bool(ref_images) and h3), width, height, length, len(loras), time.time() - t0, cold)
+    timings.record(videomodels.timing_key(card, quality, bool(ref_images) and h3), width, height, length, len(loras),
+                   time.time() - t0, cold, job_id=job.id, model=card.id, vram=peaks["vram"], ram=peaks["ram"],
+                   retries=retries)
     return mp4, next((f for f in files if f.endswith(".png")), None)
 
 
@@ -419,8 +517,20 @@ async def _run_scene(job: Job) -> None:
         job.estimate += round(cold_extra(p["quality"], p.get("model", "h3")))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         name = f"{stamp}_{p['seed']}_{job.id[:4]}"
-        mp4, png = await shoot(job, p["prompt"], p["width"], p["height"], p["length"], p["seed"], p.get("loras", []),
-                               p.get("first_frame"), f"h3studio/{name}", p["quality"], model=p.get("model", "h3"))
+        try:
+            mp4, png = await shoot(job, p["prompt"], p["width"], p["height"], p["length"], p["seed"], p.get("loras", []),
+                                   p.get("first_frame"), f"h3studio/{name}", p["quality"], model=p.get("model", "h3"))
+        except OutOfMemory:
+            # plan P4: a final Lab scene that doesn't fit after free() and a retry is shot once more at draft quality
+            from . import videomodels
+            if p["quality"] == "draft":
+                raise
+            card = videomodels.card(p.get("model", "h3"))
+            dw, dh = videomodels.size(card, p["width"] / p["height"], "draft")
+            mp4, png = await shoot(job, p["prompt"], dw, dh, p["length"], p["seed"], p.get("loras", []),
+                                   p.get("first_frame"), f"h3studio/{name}", "draft", model=p.get("model", "h3"))
+            p = {**p, "quality": "draft", "width": dw, "height": dh}
+            job.params = p
         shutil.move(mp4, config.OUTPUT_DIR / f"{name}.mp4")
         from . import render, videomodels
         if not videomodels.card(p.get("model")).sound:

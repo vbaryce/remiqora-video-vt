@@ -2,6 +2,7 @@
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 
 /** Runs a command, never rejects: { ok, stdout, timedOut }. */
@@ -87,6 +88,9 @@ async function runChecks({ platform, manifest, needs, fetchImpl = fetch }) {
     name: gpu ? gpu.name : '', vramMiB: gpu ? gpu.vramMiB : 0, minVramMiB: req.minVramMiB });
   items.push({ id: 'driver', ok: verdict.code !== 'old-driver' && !!gpu, driver: gpu ? gpu.driver : '', required: req.minDriver });
   if (!verdict.ok) fail(verdict.code, { gpu, required: req.minDriver });
+  // plan P6: RAM of this PC; under 32 GB only a warning (the low memory profile and a bigger page file help)
+  const totalRamMiB = Math.round(os.totalmem() / (1024 * 1024));
+  items.push({ id: 'ram', ok: true, warn: totalRamMiB > 0 && totalRamMiB < 30 * 1024, totalMiB: totalRamMiB });
   // two folders on one drive need their sum there
   const byVolume = new Map();
   dirs.forEach((d, i) => {

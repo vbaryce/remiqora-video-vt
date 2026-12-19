@@ -92,6 +92,7 @@ class Worker:
         self.model = "h3"   # phase 10: whose weights `warm` means (a videomodels card id)
         self.folders: Optional[dict] = None   # the weights folders it was started with
         self.memory: Optional[tuple] = None   # memory.signature() it was started with (offload profile, reserve, budget)
+        self.reclaimed = False   # plan P4: this process was already restarted for a nearly full card before a scene
 
     # ----- state -----
     @property
@@ -191,6 +192,7 @@ class Worker:
 
     async def stop(self) -> None:
         p, self.proc, self.started_at, self.warm = self.proc, None, None, False
+        self.reclaimed = False
         if p and p.poll() is None:
             try:
                 p.stdin.close()   # the worker leaves its loop on EOF

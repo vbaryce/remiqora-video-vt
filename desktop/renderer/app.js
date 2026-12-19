@@ -83,6 +83,11 @@
       detail = item.warn ? t('row.gpu.small', { name: item.name, gb, need: Math.round(item.minVramMiB / 1000) }) : item.vramMiB ? `${item.name}, ${gb} ${t('unit.gb')}` : item.name;
       if (item.ok && item.warn) kind = 'warn';
     }
+    if (item.id === 'ram') {
+      const gb = Math.round(item.totalMiB / 1024);
+      detail = item.warn ? t('row.ram.low', { gb }) : t('row.ram.detail', { gb });
+      if (item.warn) kind = 'warn';
+    }
     if (item.id === 'driver') detail = t('row.driver.detail', { v: item.driver, r: item.required });
     if (item.id === 'disk') detail = t('row.disk.detail', { free: fmtBytes(item.freeBytes), req: fmtBytes(item.requiredBytes) });
     if (item.id === 'network') detail = item.ok ? t('row.network.ok') : t('row.network.bad');

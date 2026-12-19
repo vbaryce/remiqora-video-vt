@@ -19,6 +19,14 @@ const pctOf = (m: Mem) => Math.min(100, Math.round((m.used / m.total) * 100))
 const level = (m: Mem) => (m.used / m.total >= 0.92 ? 'bad' : m.used / m.total >= 0.8 ? 'warn' : '')
 const holders = computed(() => (S.sys?.vram_by || []).filter((h) => h.gb >= 0.05).map((h) => ({ ...h, label: holderName(h.key), color: HOLDERS[h.key] })))
 const ramRows = computed(() => Object.entries(S.sys?.procs || {}).filter(([, v]) => v) as [string, number][])
+// plan P4: commit (RAM + page file) of this PC; plan P5: the pause in force
+const com = computed(() => {
+  const c = S.sys?.commit
+  if (!c || !c.limit) return null
+  const used = c.used ?? Math.max(0, c.limit - c.avail)
+  return { used, limit: c.limit, pagefile: c.pagefile, pct: Math.min(100, Math.round((used / c.limit) * 100)) }
+})
+const pauseState = computed(() => S.sys?.pause)
 
 const run = computed(() => S.jobs.find((j) => j.status === 'running'))
 const queued = computed(() => S.jobs.filter((j) => j.status === 'queued'))
@@ -77,8 +85,19 @@ function actText(j: Job | undefined, nq: number) {
   return `<b>${t('status.writer')}</b> · ${what} · ${secsOf()}`
 }
 // the pill's words: the job, the queue, what sits in memory - or, idle and empty, the short «GPU свободна»
+const idlePause = computed(() => (!run.value && !queued.value.length && (S.sys?.pause?.remaining || 0) > 0 ? Math.max(1, Math.round(S.sys!.pause!.remaining)) : 0))
 const pillText = computed(() => (!run.value && !queued.value.length && !S.sys?.llm && !(S.sys?.engine === 'ready' && (S.sys.engine_ram || 0) > 2) && !(cloudy.value && S.sys?.engine_model)
-  ? t(cloudy.value ? 'status.cloudIdle' : 'status.gpuIdle') : actText(run.value, queued.value.length)))
+  ? (idlePause.value ? t('status.pauseIdle', { s: idlePause.value }) : t(cloudy.value ? 'status.cloudIdle' : 'status.gpuIdle')) : actText(run.value, queued.value.length)))
+// where the waiting time comes from: the manual pause, the quiet hours or the rest after a scene
+function pauseWhat() {
+  const p = S.sys?.pause
+  if (!p) return ''
+  const s = Math.max(1, Math.round(p.remaining))
+  const left = s >= 60 ? `${Math.floor(s / 60)} ${t('common.min')}${s % 60 ? ` ${s % 60} ${t('common.s')}` : ''}` : `${s} ${t('common.s')}`
+  const src = p.manual >= p.rest && p.manual >= p.night ? t('status.pauseManual')
+    : p.night >= p.rest ? t('status.pauseNight', { from: p.from, to: p.to }) : t('status.pauseRest')
+  return `${t('status.pauseLeft', { s: left })} · ${src}`
+}
 const kind = jobKindName
 const proj = (j: Job) => j.params?.project as string | undefined
 
@@ -95,6 +114,17 @@ function stop(j: Job) {
 const unqueue = (j: Job) => post(`/api/jobs/${j.id}/cancel`).then(pollJobs).catch((e) => banner(e.message))
 async function unload() {
   try { await api('/api/engine/free', { method: 'POST' }); await pollSystem() } catch (e) { banner((e as Error).message) }
+}
+// plan P5: a pause asked from the status bar, and «Passer la pause» (drops the manual pause or lets the waiting job go on)
+async function startPause(seconds: number) {
+  try { await post('/api/pause', { seconds }); await pollSystem() } catch (e) { banner((e as Error).message) }
+}
+async function skipPause() {
+  try {
+    if (run.value && run.value.phase === 'pause') await post(`/api/jobs/${run.value.id}/skip-pause`)
+    else await post('/api/pause/skip')
+    await Promise.all([pollJobs(), pollSystem()])
+  } catch (e) { banner((e as Error).message) }
 }
 </script>
 
@@ -113,12 +143,18 @@ async function unload() {
           <span class="bar big" role="progressbar" :aria-valuenow="pct(run) || 0" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: `${pct(run) || 0}%`, background: color(run) }" /></span>
           <div class="ap-acts"><router-link v-if="proj(run)" class="btn" :to="run.kind.startsWith('graph') ? `/g/${proj(run)}` : `/p/${proj(run)}${stageKind(run) === 'render' ? '/video' : ''}`" @click="panel = false">{{ t('status.openVideo') }}</router-link>
             <router-link v-else-if="run.kind === 'scene'" class="btn" to="/lab" @click="panel = false">{{ t('status.openLab') }}</router-link>
+            <button v-if="run.phase === 'pause'" type="button" class="btn" @click="skipPause">{{ t('status.skipPause') }}</button>
             <button type="button" class="btn danger" @click="stop(run)">{{ t('common.stop') }}</button></div>
         </template>
         <template v-else>
           <p class="muted">{{ t(cloudy ? 'status.freeTextCloud' : 'status.freeText') }}</p>
           <div v-if="S.sys?.engine === 'ready' && !queued.length" class="ap-acts"><button type="button" class="btn" :title="t('status.unloadTitle')" @click="unload">{{ t('status.unload') }}</button></div>
         </template>
+        <div v-if="!run && pauseState && !cloudy" class="ap-sec"><span class="lbl">{{ t('status.pause') }}</span>
+          <div v-if="(pauseState.remaining || 0) > 0" class="ap-row"><span>{{ pauseWhat() }}</span>
+            <button type="button" class="btn" @click="skipPause">{{ t('status.skipPause') }}</button></div>
+          <div v-else class="ap-acts"><button v-for="s in pauseState.manual_choices" :key="s" type="button" class="btn" @click="startPause(s)">{{ t('status.pauseFor', { n: Math.round(s / 60) }) }}</button></div>
+          <span class="muted small">{{ t('status.pauseHint') }}</span></div>
         <div v-if="queued.length" class="ap-sec"><span class="lbl">{{ t('status.queue') }}</span>
           <div v-for="j in queued" :key="j.id" class="ap-row"><span>{{ kind(j) }}{{ proj(j) ? ` · ${projectName(proj(j)!)}` : "" }}</span>
             <button type="button" class="ghost" :aria-label="t('status.unqueue')" @click="unqueue(j)">×</button></div></div>
@@ -126,6 +162,9 @@ async function unload() {
           <div v-if="S.sys?.ram" class="ap-m"><div class="ap-row"><span class="muted">{{ t('status.ram') }}</span><span><b>{{ gb(S.sys.ram.used) }}</b> / {{ gb(S.sys.ram.total) }} {{ t('common.gb') }} · {{ pctOf(S.sys.ram) }}%</span></div>
             <span class="bar big"><i :class="level(S.sys.ram)" :style="{ width: `${pctOf(S.sys.ram)}%` }" /></span>
             <div v-for="[k, v] in ramRows" :key="k" class="ap-row muted"><span>{{ t('status.holds', { name: holderName(k) }) }}</span><span>{{ gb(v) }} {{ t('common.gb') }}</span></div></div>
+          <div v-if="com" class="ap-m"><div class="ap-row"><span class="muted">{{ t('status.commit') }}</span><span><b>{{ gb(com.used) }}</b> / {{ gb(com.limit) }} {{ t('common.gb') }} · {{ com.pct }}%</span></div>
+            <span class="bar big"><i :class="com.pct >= 92 ? 'bad' : com.pct >= 80 ? 'warn' : ''" :style="{ width: `${com.pct}%` }" /></span>
+            <div class="ap-row muted"><span>{{ t('status.pagefile') }}</span><span>{{ gb(com.pagefile) }} {{ t('common.gb') }}</span></div></div>
           <div v-if="S.sys?.vram" class="ap-m"><div class="ap-row"><span class="muted">{{ S.sys.vram.name || t('status.vram') }}</span><span><b>{{ gb(S.sys.vram.used) }}</b> / {{ gb(S.sys.vram.total) }} {{ t('common.gb') }} · {{ pctOf(S.sys.vram) }}%</span></div>
             <span class="bar big"><i v-for="h in holders" :key="h.key" :style="{ width: `${Math.min(100, (h.gb / S.sys.vram.total) * 100)}%`, background: h.color }" /></span>
             <div v-for="h in holders" :key="h.key" class="ap-row"><span><i class="sw" :style="{ background: h.color }" />{{ h.label }}<small v-if="h.key === 'llm' && S.sys.llm">{{ S.sys.llm }}</small></span><span>{{ gb(h.gb) }} {{ t('common.gb') }}</span></div>

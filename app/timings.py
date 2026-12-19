@@ -10,16 +10,22 @@ in 20 s, a 4090 in 100-115 s), and an estimate uses only its own card's records.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import statistics
 import threading
 import time
+from typing import Optional
 
 from . import config
 from .engine import graphs
 
 FILE = config.DATA_DIR / "timings.json"
 KEEP = 120   # all cards together
+SCENE_LOG = config.DATA_DIR / "scene_log.jsonl"   # one line per scene shot (plan P4): seconds, peaks, memory profile
+SCENE_KEEP = 500   # lines kept in the scene journal
+PEAK_EVERY = 1.0   # seconds between two readings of the video memory and the worker's RAM during a shot
+_scene_lock = threading.Lock()
 # seconds per 5 s scene (124 frames), int8, warm, RTX 4080 - measured 2026-10-21
 BASE = {"draft": (960 * 544, 95.0), "final": (1344 * 768, 271.0)}
 COLD = 25.0
@@ -53,12 +59,87 @@ def _load() -> list[dict]:
         return []
 
 
-def record(quality: str, width: int, height: int, length: int, loras: int, seconds: float, cold: bool) -> None:
+def scene_mode() -> str:
+    """The memory profile in force (high / low / cpu), the `mode` of a scene's journal line."""
+    try:
+        from . import memory
+        return memory.profile()["offload"]
+    except Exception:  # noqa: BLE001 - only a label in the journal
+        return "?"
+
+
+def log_scene(row: dict) -> None:
+    """Append a scene's line to data/scene_log.jsonl (one JSON object a line, the last SCENE_KEEP kept)."""
+    with _scene_lock:
+        try:
+            old = SCENE_LOG.read_text(encoding="utf-8").splitlines() if SCENE_LOG.exists() else []
+        except OSError:
+            old = []
+        lines = [*old, json.dumps(row, ensure_ascii=False)]
+        try:
+            SCENE_LOG.parent.mkdir(parents=True, exist_ok=True)
+            SCENE_LOG.write_text("\n".join(lines[-SCENE_KEEP:]) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def scenes(limit: int = 50) -> list[dict]:
+    """The last `limit` lines of the scene journal, oldest first."""
+    try:
+        lines = SCENE_LOG.read_text(encoding="utf-8").splitlines()[-limit:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+async def watch_peaks(peaks: dict, stop: asyncio.Event, pid=None, every: Optional[float] = None) -> None:
+    """While a shot runs: sample the card's used video memory (nvidia-smi) and the worker's RAM into `peaks`
+    {"vram", "ram"} - the highest seen. `pid`: the worker's process (a number, or a function giving it - it changes
+    when the worker restarts; None: no worker reading). Every `PEAK_EVERY` seconds (or `every`); readings that aren't
+    there (no nvidia-smi, not Windows) leave None."""
+    from . import sysinfo
+    every = PEAK_EVERY if every is None else every
+
+    def sample() -> None:
+        try:
+            v = sysinfo.vram(force=True)
+            if v and v.get("used") is not None and (peaks.get("vram") is None or v["used"] > peaks["vram"]):
+                peaks["vram"] = round(float(v["used"]), 1)
+            p = pid() if callable(pid) else pid
+            if p:
+                r = sysinfo.process_ram(p)
+                if r is not None and (peaks.get("ram") is None or r > peaks["ram"]):
+                    peaks["ram"] = round(float(r), 1)
+        except Exception:  # noqa: BLE001 - a meter never stops a shot
+            pass
+
+    while not stop.is_set():
+        await asyncio.to_thread(sample)
+        try:
+            await asyncio.wait_for(stop.wait(), every)
+        except asyncio.TimeoutError:
+            pass
+
+
+def record(quality: str, width: int, height: int, length: int, loras: int, seconds: float, cold: bool, *,
+           job_id: str = "", model: str = "", vram: Optional[float] = None, ram: Optional[float] = None,
+           retries: int = 0) -> None:
+    """A fresh shot: the estimate's record (timings.json) and its line in the scene journal (scene_log.jsonl:
+    seconds, peaks of the video memory and the worker's RAM, memory profile, cold or warm, retries)."""
     with _lock:
         rows = _load()
         rows.append({"q": quality, "px": width * height, "frames": length, "loras": loras, "s": round(seconds, 1),
                      "cold": cold, "e": engine_key(), "t": int(time.time())})
         FILE.write_text(json.dumps(rows[-KEEP:], indent=0), encoding="utf-8")
+    log_scene({"t": int(time.time()), "ok": True, "job": job_id, "model": model or quality, "q": quality, "w": width,
+               "h": height, "frames": length, "loras": loras, "s": round(seconds, 2), "cold": cold,
+               "mode": scene_mode(), "vram": vram, "ram": ram, "retries": retries, "e": engine_key()})
 
 
 def _rate(rows: list[dict]) -> float:

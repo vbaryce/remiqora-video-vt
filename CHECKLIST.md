@@ -72,29 +72,31 @@ Convention : `[x]` = fait et vérifié dans ce dépôt, `[ ]` = à faire.
 - [x] `tools/test_pipeline.py` : sans GPU (faux `shoot_scene`, checks, `lips_of`, `voice.measured`, `add_silence`) — recouvrement check/lips/voix avec la scène suivante, retake décidé après la scène suivante et conservé, continuation qui attend le retake de sa source et démarre du bon PNG, `add_silence` (wan5b) lancé après la génération suivante et attendu par les checks, retake WAN avec sa propre piste muette, `stop_after` → **all ok**.
 - [ ] Critère réel : les checks et l'audio ne bloquent plus le GPU ; RTX/RIFE ne tournent plus avec les modèles chargés — vérifié par tests sans GPU, reste à confirmer sur la machine 8 Go / 32 Go (pas de GPU, de cœur ComfyUI ni de poids ici).
 
-## P4 — Robustesse mémoire et mesures
+## P4 — Robustesse mémoire et mesures (code fait ; mesure réelle à faire)
 
-- [ ] Journaliser par scène : durée, pic VRAM, pic RAM worker, mode, froid/chaud (`timings.py`).
-- [ ] Cascade OOM : `free()` → retry → baisse de qualité → message clair.
-- [ ] Redémarrage proactif du worker si fragmentation VRAM ou RAM résiduelle élevée.
-- [ ] Compléter le panneau mémoire (barre d'état) : commit Windows / fichier d'échange.
-- [ ] Critère : un OOM simulé se résout ou affiche un message actionnable.
+- [x] Journaliser par scène (`timings.py`) : `data/scene_log.jsonl` (dernières 500 lignes) — durée, pics VRAM (`watch_peaks`, nvidia-smi) et RAM du worker, profil mémoire (`mode`), froid/chaud, modèle, qualité, taille, job, retries, `ok` / `error` pour un échec. `timings.record` garde `timings.json` pour les estimations et ajoute la ligne au journal.
+- [x] Cascade OOM : `jobs.shoot` reconnaît les messages d'OOM (CUDA, torch, allocation, fichier d'échange) → `COMFY.free()` (et redémarrage du worker s'il garde RAM/VRAM) → même scène une fois de plus → `OutOfMemory` (sous-classe d'`EngineError`). `render.shoot_scene` (et une scène du Labo, `jobs._run_scene`) refait alors une scène `final` en brouillon (taille brouillon, sa propre clé de cache) ; si le brouillon ne tient pas non plus, message clair RU/EN (ce qui manque, quoi fermer ou changer, rappel pagefile/RAM).
+- [x] Redémarrage proactif du worker (`memory.worker_stale`, `memory.vram_low`, `jobs._stale_reason`) : avant chaque scène, un worker froid (après `free()`, une pause, le passage d'encodage) qui tient encore plus que sa part de RAM ou de la VRAM après déchargement est redémarré ; en profil `low`/`cpu`, un worker chaud dont la carte a moins de 5 % de libre est libéré et redémarré une fois par processus (`Worker.reclaimed`) ; `pauses._unload` et la bascule de modèle utilisent le même test. Profil `high` inchangé.
+- [x] `tools/test_p4.py` : journal (ligne, rétention, pics), pics échantillonnés, OOM (free+retry, échec clair, worker résiduel), brouillon `render.shoot_scene` et Labo, redémarrages proactifs (RAM, VRAM, carte pleine en `low`, une fois par processus, `high` inchangé), pause → **all ok**.
+- [x] Panneau mémoire (barre d'état) : ligne « Память с подкачкой » (commit Windows) + fichier d'échange, lue depuis `/api/system` (`commit`, `sysinfo.commit()`).
+- [ ] Critère réel : sur la machine 8 Go / 32 Go, un OOM se résout par la cascade ou affiche le message clair, et le redémarrage proactif évite les OOM par fragmentation — vérifié par tests sans GPU seulement (pas de GPU, de cœur ComfyUI ni de poids ici).
 
-## P5 — Scheduler de pauses avancé (optionnel)
+## P5 — Scheduler de pauses avancé — code fait
 
-- [ ] Vérifier qu'une scène en cache ne déclenche pas de pause (déjà le cas via `Engine.run`).
-- [ ] Option « pas de déchargement si la scène suivante est en cache ».
-- [ ] Pause manuelle depuis la barre d'état ; bouton « Passer la pause » (`POST /api/jobs/{id}/skip-pause`).
-- [ ] Fenêtres horaires de pause (ex. nuit).
+- [x] Vérifier qu'une scène en cache ne déclenche ni pause ni déchargement (`render.shoot_scene` rend la scène du disque avant le moteur ; `tools/test_p5.py`, avec `GEN_PAUSE` actif).
+- [x] Option « pas de déchargement si la scène suivante est en cache » : c'est le même chemin (retour `cached: True` avant `on_start`/`jobs.shoot`) ; le temps de cache écoulé réduit la pause restante.
+- [x] Pause manuelle depuis la barre d'état (`POST /api/pause {seconds}` : 15/30/60 min, 0 annule ; `POST /api/pause/skip`) et bouton « Пропустить паузу » (`POST /api/jobs/{id}/skip-pause`, `pauses.skip`).
+- [x] Fenêtres horaires de pause : `PAUSE_FROM` / `PAUSE_TO` (HH:MM local, vide = off, traverse minuit), réglage dans `settings.py`, carte Pause des Réglages, `.env.example`, `/api/system` (`pause`).
+- [x] `tools/test_p5.py` et non-régression (`test_pauses.py`, `test_p4.py`, `test_app_settings.py`…) → **all ok**.
 
 ## P6 — Application desktop compilée
 
-- [ ] Vérifier que `desktop/` embarque le nouveau build frontend (carte Pause + barre d'état).
-- [ ] Intégrer les profils mémoire P1/P2 dans l'assistant d'installation (détection VRAM/RAM, conseil pagefile).
+- [x] Vérifier que `desktop/` embarque le nouveau build frontend (carte Pause + barre d'état) : `frontend/dist` est dans `KEEP` de `desktop/scripts/prepare-resources.js`.
+- [x] Intégrer les profils mémoire P1/P2 dans l'assistant d'installation : `desktop/src/bootstrap/checks.js` (`os.totalmem()`, ligne `ram`, avertissement sous 32 Go), `desktop/renderer/app.js` (`checkRow`), textes RU/EN dans `desktop/renderer/i18n.js` (profil `low`, pagefile 24–32 Go).
 - [ ] Portabilité Linux/macOS si nécessaire : `psutil` pour RAM/processus, équivalent Job Object, `os.startfile` → `xdg-open`/`open`, chemins sans `.exe`.
 - [ ] Signer l'installeur (SmartScreen) et activer les mises à jour.
-- [ ] Documenter `GEN_PAUSE` et les nouveaux réglages dans l'aide intégrée.
-- [ ] Critère : `cd desktop && npm run dist` produit un installeur testé sur une machine 8 Go / 32 Go.
+- [x] Documenter `GEN_PAUSE` et les nouveaux réglages dans l'aide intégrée (`help.ts`, `help.en.b.ts`), `.env.example`, `README.md`, `README.ru.md`.
+- [ ] Critère : `cd desktop && npm run dist` produit un installeur testé sur une machine 8 Go / 32 Go — non faisable ici (pas de Windows ni de GPU).
 
 ---
 
@@ -111,6 +113,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python tools/test_memory.py
 .venv/bin/python tools/test_p2llm.py
 .venv/bin/python tools/test_pipeline.py
+.venv/bin/python tools/test_p4.py
+.venv/bin/python tools/test_p5.py
 .venv/bin/python tools/test_worker_crash.py
 
 # build interface (vue-tsc + vite)

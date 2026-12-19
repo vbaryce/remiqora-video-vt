@@ -24,7 +24,7 @@ Le dépôt est pensé et réglé pour **16 Go de VRAM** :
 
 Sur **8 Go / 32 Go**, les limites arrivent dans cet ordre : **le LLM ne rentre plus en VRAM** → **le UNET 21 Go est entièrement streamé** → **la RAM/commit Windows devient le goulot** (mapping safetensors 2× à la première ouverture) → **les post-traitements (ffmpeg, RTX, RIFE, checks) tournent pendant que les modèles sont encore chargés** → **les bascules de modèle coûtent 10–40 s chacune**.
 
-Les lots **P0** (pause entre générations avec déchargement automatique), **P1** (profil mémoire 8 Go / 32 Go : `app/memory.py`, options du worker, seuils de RAM, sœur, `tools/bench_memory.py`), **P2** (encodeur texte sur CPU en `low`, libération après `encode_ahead`, garde-fou avant chargement ; écrivain LLM : contexte 8192, KV q8_0, `-fa on`, `--no-mmap`, `LLM_KEEP_ALIVE`, simultanéité contrôlée écrivain CPU ↔ modèle GPU) et **P3** (déchargement avant montage/RTX/RIFE, `STORE` conservé par `free`, arrêt du worker en 5 s, checks `lips_of` / `check_clip` / `voice.measured` en arrière-plan pendant la scène suivante, `add_silence` différé après le lancement de la scène suivante, retakes et continuations préservés) sont **implémentés et testés** dans ce dépôt (`tools/test_pipeline.py` pour P3). Le choix des poids quantifiés pour les petits modèles et les lots **P4 à P6** restent à mener ; la mesure réelle sur GPU 8 Go / 32 Go reste à faire avec `tools/bench_memory.py`.
+Les lots **P0** (pause entre générations avec déchargement automatique), **P1** (profil mémoire 8 Go / 32 Go : `app/memory.py`, options du worker, seuils de RAM, sœur, `tools/bench_memory.py`), **P2** (encodeur texte sur CPU en `low`, libération après `encode_ahead`, garde-fou avant chargement ; écrivain LLM : contexte 8192, KV q8_0, `-fa on`, `--no-mmap`, `LLM_KEEP_ALIVE`, simultanéité contrôlée écrivain CPU ↔ modèle GPU) et **P3** (déchargement avant montage/RTX/RIFE, `STORE` conservé par `free`, arrêt du worker en 5 s, checks `lips_of` / `check_clip` / `voice.measured` en arrière-plan pendant la scène suivante, `add_silence` différé après le lancement de la scène suivante, retakes et continuations préservés) sont **implémentés et testés** dans ce dépôt (`tools/test_pipeline.py` pour P3), de même que **P4** (journal par scène avec pics VRAM/RAM, cascade OOM `free` → retry → brouillon → message clair, redémarrage proactif du worker, panneau mémoire commit/pagefile dans `/api/system` et la barre d'état ; `tools/test_p4.py`), **P5** (pause manuelle depuis la barre d'état, « Passer la pause », fenêtres horaires `PAUSE_FROM`/`PAUSE_TO`, scène en cache sans pause ni déchargement ; `tools/test_p5.py`) et la partie faisable de **P6** (assistant desktop : contrôle de la RAM et conseil pagefile/profil low ; aide intégrée et README/RU à jour ; `desktop/scripts/prepare-resources.js` embarque déjà `frontend/dist`). Restent à faire : le choix des poids quantifiés pour les petits modèles, la signature de l'installeur et la portabilité Linux/macOS, `npm run dist` testé sur Windows, et la mesure réelle sur GPU 8 Go / 32 Go avec `tools/bench_memory.py` et `data/scene_log.jsonl`.
 
 ---
 
@@ -63,7 +63,7 @@ Légende : **Gravité** = impact sur la cible 8 Go / 32 Go (🔴 bloquant, 🟠 
 | 7 | **Coût des bascules de modèle** : `jobs.engine()` fait `free()` puis, si gonflé, `stop()`/`ensure()` ; `picture.ready()` duplique cette logique sans le test de RAM ; `llm.session` fait `COMFY.free()` avant chaque job LLM. | `app/jobs.py::engine`, `app/picture.py::ready`, `app/llm/client.py::session` | 🟠 | Sur 32 Go, `free()` laisse torch réserver des arènes : la RAM ne redescend pas toujours ; redémarrer le worker à chaque changement de modèle ajoute 10–40 s par bascule (Krea → FLUX.2 → H3 → LTX 2.3 → Krea dans une même vidéo). |
 | 8 | **`encode_ahead` incompatible avec un déchargement** : le passage unique de l'encodeur texte stocke les conditionnements dans `h3nodes.STORE` (RAM du worker) ; `free()` vide `STORE`. | `app/jobs.py::encode_ahead`, `app/engine/h3nodes.py`, `h3worker.py` (`free`) | 🟡 | Après une pause ou un `free()`, la scène H3 suivante recharge l'encodeur 32B pour ré-encoder son prompt (perte du gain, ~13 s + pic VRAM/RAM). |
 | 9 | **Écrivain non persistant et bloquant** : `llama-server` est arrêté à la fin de chaque job LLM, relancé au job suivant ; aucun réglage de couches GPU (`-ngl`), de quantification KV (`-ctk/-ctv`), de `--n-cpu-moe`, ni de contexte réduit pour petit GPU. | `app/llm/client.py` | 🟠 | Sur 8 Go le LLM doit tourner en CPU (32 Go de RAM suffisent pour Q8) ou en offload partiel ; le relancer à chaque appel coûte 5–15 s. |
-| 10 | **Aucune garde VRAM/RAM proactive** : pas de vérification du budget avant `COMFY.run` ; seuls des rattrapages après coup (OOM → `free()` + retry une fois ; worker mort → restart + retry). | `app/jobs.py::shoot`, `app/engine/worker.py` | 🟡 | Sur 8 Go les reprises coûtent une scène entière ; pas de baisse automatique de résolution/qualité en cas de manque. |
+| 10 | **Aucune garde VRAM/RAM proactive** : pas de vérification du budget avant `COMFY.run` ; seuls des rattrapages après coup (OOM → `free()` + retry une fois ; worker mort → restart + retry). | `app/jobs.py::shoot`, `app/engine/worker.py` | ✅ corrigé (P2/P4) | Garde-fou `_guard_load` avant chargement (P2) ; redémarrage proactif du worker (RAM/VRAM résiduelles, carte presque pleine en `low`/`cpu`) et cascade OOM `free` → retry → brouillon → message clair (P4). |
 | 11 | **Estimations de durée non sensibles au mode mémoire** : `timings.py` mesure la machine mais pas le mode (VRAM partagée, lowvram) ; `cold_extra` ne distingue pas un chargement 100 % CPU. | `app/timings.py`, `app/jobs.py::cold_extra` | 🟡 | Temps restant faux en mode 8 Go. |
 | 12 | **Verrouillage Windows** : Job Objects (`winjob.py`), `GlobalMemoryStatusEx`, `os.startfile`, chemins `.exe`, `LOCALAPPDATA`, `taskkill` implicite. `sysinfo.ram()` renvoie `None` hors Windows → `_worker_bloated()` renvoie `False`. | `app/engine/winjob.py`, `app/sysinfo.py`, `app/main.py` | 🟡 | Pour l'application desktop compilée, Linux/macOS nécessiteraient `psutil` (déjà dans le venv moteur) et un équivalent de Job Object ; aujourd'hui seule Windows est supportée. |
 | 13 | **Pas de réglage de pause / repos entre générations** : aucun mécanisme de pause, aucun déchargement planifié. | `app/jobs.py`, `app/render.py`, `app/graph.py` | ✅ corrigé (P0) | Voir §5 : `app/pauses.py`, `GEN_PAUSE`, UI Réglages + barre d'état. |
@@ -128,28 +128,32 @@ Voir §5 pour le détail. Résultat : `GEN_PAUSE` (0 ou 30 s … 20 min), porte 
 5. **Générer en parallèle quand c'est possible** ✅ (même chantier que le point 1 pour les checks et `add_silence`) : les étapes purement CPU tournent avec le GPU ; les générations GPU restent sérialisées (un seul worker).
 6. **Démarrage worker** ✅ : le worker reste chaud après un job en local (rien ne l'arrête entre deux jobs en file : seuls `GEN_PAUSE`, une bascule/gonflement dans `worker_for`, les réglages et la fermeture l'arrêtent) ; `Worker.stop()` attend 5 s au lieu de 10 s.
 
-### P4 — Robustesse mémoire et mesures
+### P4 — Robustesse mémoire et mesures (code fait ; mesure réelle à faire)
 
-1. Journaliser par scène : durée, pic VRAM, pic RAM worker, mode (low/high), `cold/hot` → `timings.py`.
-2. Sur OOM : stratégie en cascade `free()` → retry → baisse de qualité (`final`→`draft`) → message clair.
-3. Surveiller la fragmentation VRAM (free/total nvidia-smi) avant chaque scène ; redémarrer le worker de façon proactive au-delà d'un seuil.
-4. Ajouter une page ou un panneau « Diagnostic mémoire » (barre d'état existante : RAM, VRAM, détenteurs — déjà bien, à compléter avec commit Windows et pagefile).
+**État** : points 1, 2, 3 et 4 (panneau mémoire commit/pagefile dans `/api/system`, `StatusBar.vue`, Réglages) faits et testés sans GPU (`tools/test_p4.py` ; non-régression P0–P3 OK) ; la mesure réelle sur 8 Go / 32 Go reste à faire.
 
-### P5 — Scheduler de pauses avancé (extension de P0)
+1. **Journal par scène** ✅ : `timings.watch_peaks` échantillonne toutes les secondes (nvidia-smi et RAM du worker) pendant que le graphe tourne ; `timings.record` ajoute à `data/scene_log.jsonl` (500 dernières lignes) une ligne par scène : heure, job, modèle, qualité, taille, frames, durée, pics VRAM / RAM worker, profil mémoire (`mode`), froid/chaud, retries, `ok` (et `error` pour un échec). `timings.scenes()` relit le journal ; `timings.json` pour les estimations ne change pas.
+2. **Cascade OOM** ✅ : `jobs.shoot` reconnaît les messages d'OOM (CUDA, torch, allocation, fichier d'échange trop petit) → `COMFY.free()`, redémarrage du worker s'il tient encore RAM/VRAM (`_stale_reason`), même scène une fois de plus → `OutOfMemory` (sous-classe d'`EngineError`). `render.shoot_scene` refait alors une scène `final` au format brouillon (nouvelle clé de cache, `draft: true`) ; `jobs._run_scene` (Labo) fait de même et met à jour les paramètres/métadonnées. Si le brouillon ne tient pas non plus : message clair RU/EN (mémoire vidéo insuffisante, quoi fermer ou changer, rappel pagefile / RAM basse).
+3. **Redémarrage proactif** ✅ : `memory.vram_low` (moins de 5 % de la carte libre) et `memory.worker_stale` (worker froid tenant plus que sa part de RAM ou > 0,5 Go de VRAM après déchargement, ou carte presque pleine) ; `jobs.worker_for` (avant chaque scène) redémarre un worker froid encombré, et en profil `low`/`cpu` libère + redémarre une fois par processus (`Worker.reclaimed`) un worker chaud dont la carte est presque pleine ; `pauses._unload` et la bascule de modèle utilisent le même test. Profil `high` inchangé (mêmes règles qu'avant).
+4. Panneau « Diagnostic mémoire » (barre d'état : RAM, VRAM, détenteurs, commit Windows / fichier d'échange) — **fait** (`/api/system` → `commit`, ligne « Память с подкачкой » dans le panneau).
 
-- Pause uniquement entre scènes **réellement générées** (déjà le cas : les scènes en cache ne passent pas par `Engine.run`).
-- Option « ne pas décharger si la scène suivante est déjà en cache » / « pause seulement si durée ≥ X ».
-- Pause programmée (fenêtres horaires, ex. la nuit) ; pause manuelle depuis la barre d'état (« Pause 5 min »).
-- Bouton « Passer la pause » (API `POST /api/jobs/{id}/skip-pause`) — non demandé, à ajouter si utile.
+### P5 — Scheduler de pauses avancé (extension de P0) — code fait
 
-### P6 — Application desktop compilée
+**État** : fait et testé sans GPU (`tools/test_p5.py`).
+
+- **Fait** — Pause uniquement entre scènes **réellement générées** : `render.shoot_scene` rend une scène en cache avant `on_start` et `jobs.shoot` (ni pause ni déchargement ; testé avec `GEN_PAUSE` actif) ; le temps passé sur du cache écoulé réduit la pause restante.
+- **Fait** — Option « ne pas décharger si la scène suivante est déjà en cache » : c'est le même chemin (retour `cached: True` avant le moteur).
+- **Fait** — Fenêtres horaires `PAUSE_FROM` / `PAUSE_TO` (HH:MM local, vide = off, traverse minuit ; `pauses.night_remaining()`, `settings.QUIET`, carte Pause des Réglages, `.env.example`) ; pause manuelle depuis la barre d'état (`POST /api/pause {seconds}` : 900/1800/3600 s, 0 annule ; `POST /api/pause/skip`).
+- **Fait** — Bouton « Пропустить паузу » (`POST /api/jobs/{id}/skip-pause`, `pauses.skip`) dans la pastille quand la tâche attend (pause manuelle, repos `GEN_PAUSE` ou heures calmes) ; `/api/system` expose `pause`, la barre d'état l'affiche et propose les boutons 15/30/60 min.
+
+### P6 — Application desktop compilée (partie faisable faite)
 
 Le dépôt contient déjà `desktop/` (Electron + `electron-builder`, `npm run dist` → `Remiqora-Video-Setup-<version>.exe`, wizard de premiers pas, `desktop/src/server.js` lance l'API sur 127.0.0.1:8810).
 
-1. Vérifier que `SettingsGeneral` (nouvelle carte « Pause entre générations ») et la barre d'état sont bien servis par le build `frontend/dist` embarqué.
-2. Intégrer les profils mémoire P1/P2 à l'assistant d'installation (détection VRAM/RAM → proposition `low`/`high`, pagefile conseillé).
-3. Portabilité Linux/macOS (optionnelle, si l'objectif « application autonome » n'est pas Windows-only) : remplacer `winjob.py` (Job Objects) par `psutil` / groupes de processus, `sysinfo.ram()` par `psutil.virtual_memory()`, `os.startfile` par `xdg-open`/`open`, chemins `.exe` → `/` ; `winjob.kill_with_us` a déjà un retour `None` hors Windows.
-4. Signer l'installeur (SmartScreen) et activer les mises à jour ; documenter la variable `GEN_PAUSE` dans l'aide intégrée.
+1. **Fait** — `frontend/dist` (carte Pause, barre d'état) est dans `KEEP` de `desktop/scripts/prepare-resources.js` et part dans l'installeur.
+2. **Fait (partie faisable)** — `desktop/src/bootstrap/checks.js` lit `os.totalmem()` et ajoute une ligne RAM (avertissement sous 32 Go) ; `desktop/renderer/app.js` (`checkRow`) et `i18n.js` (RU/EN) conseillent le profil `low` et un pagefile de 24–32 Go. La proposition automatique `low`/`high` est déjà faite par `app/memory.py` (`auto`) côté serveur.
+3. **À faire** — Portabilité Linux/macOS : remplacer `winjob.py` (Job Objects) par `psutil` / groupes de processus, `sysinfo.ram()` par `psutil.virtual_memory()`, `os.startfile` par `xdg-open`/`open`, chemins `.exe` → `/` ; `winjob.kill_with_us` a déjà un retour `None` hors Windows.
+4. **Fait pour la doc, reste à faire** — `GEN_PAUSE`, `PAUSE_FROM`/`PAUSE_TO`, le profil mémoire et la pause sont documentés dans l'aide intégrée (`help.ts`, `help.en.b.ts`), `.env.example`, `README.md`, `README.ru.md` ; signature de l'installeur (SmartScreen) et mises à jour automatiques : non faisables ici. Critère `npm run dist` testé sur Windows 8 Go / 32 Go : non fait ici (pas de Windows ni de GPU).
 
 ---
 
@@ -226,10 +230,10 @@ Règle d'or sur 32 Go : **ne jamais avoir UNET + encodeur texte + écrivain char
 2. **P2** (TE sur CPU + écrivain CPU/partiel) — critère : rédaction d'un storyboard + scène H3 sans dépasser 8 Go ; mesure du temps par scène avant/après.
 3. **P3** (pipeline) — critère : checks et `add_silence` ne bloquent plus la scène suivante ; RTX/RIFE ne tournent plus avec les modèles chargés.
 4. **P4** (robustesse/mesures) — critère : journal par scène avec pics mémoire ; OOM résolu par cascade ou message clair.
-5. **P5** (scheduler avancé) — selon besoin.
-6. **P6** (desktop) — critère : `npm run dist` produit un installeur incluant les nouveaux réglages, testé sur une machine 8 Go / 32 Go.
+5. **P5** (scheduler avancé) — code fait et testé (`tools/test_p5.py`) : pause manuelle, « Passer la pause », fenêtres horaires, scène en cache sans pause.
+6. **P6** (desktop) — partie faisable faite (ligne RAM dans l'assistant, aide, README) ; critère restant : `npm run dist` produit un installeur incluant les nouveaux réglages, testé sur une machine 8 Go / 32 Go.
 
-Chaque phase se valide par : `tools/test_pauses.py`, `tools/test_app_settings.py`, `tools/test_worker_crash.py`, `npm run build` (frontend), puis un essai réel sur GPU (non réalisable dans cet environnement).
+Chaque phase se valide par : `tools/test_pauses.py`, `tools/test_app_settings.py`, `tools/test_worker_crash.py`, `tools/test_p4.py`, `tools/test_p5.py`, `npm run build` (frontend), puis un essai réel sur GPU (non réalisable dans cet environnement).
 
 ---
 

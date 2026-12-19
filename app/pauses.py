@@ -13,13 +13,17 @@ The pause is counted from the end of the last generation: time the studio spends
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Optional
 
 from . import config
 
 MIN_REST = 0.5          # seconds: less left than this is not worth unloading the models for
+_HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 _last_done: Optional[float] = None
+_manual_until: Optional[float] = None   # the pause asked from the status bar (plan P5): time.monotonic() it ends
+_skipped: set[str] = set()              # jobs whose «Passer la pause» was pressed (plan P5)
 _waits: list[float] = []   # the pauses waited, seconds (the last 50), for the log and the tests
 
 
@@ -35,17 +39,86 @@ def ended() -> None:
 
 
 def reset() -> None:
-    """Forget the last generation (a fresh start, the tests): the next generation does not wait."""
-    global _last_done
+    """Forget the last generation, the manual pause and the skips (a fresh start, the tests): the next generation does
+    not wait."""
+    global _last_done, _manual_until
     _last_done = None
+    _manual_until = None
+    _skipped.clear()
 
 
-def remaining() -> float:
-    """Seconds still to wait before the next generation (0: none, or no pause set)."""
+def manual_remaining() -> float:
+    """Seconds left of the pause asked from the status bar (0: none)."""
+    if _manual_until is None:
+        return 0.0
+    return max(0.0, _manual_until - time.monotonic())
+
+
+def start_manual(seconds: int) -> float:
+    """A pause asked from the status bar: the next generation (and one waiting now) waits `seconds`; 0 cancels it."""
+    global _manual_until
+    s = int(seconds or 0)
+    _manual_until = time.monotonic() + s if s > 0 else None
+    return manual_remaining()
+
+
+def skip_manual() -> None:
+    """Drop the pause asked from the status bar."""
+    global _manual_until
+    _manual_until = None
+
+
+def _minutes(hhmm: str) -> Optional[int]:
+    m = _HHMM.fullmatch(str(hhmm or "").strip())
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def night_remaining(now: Optional[float] = None) -> float:
+    """Seconds left of the quiet hours (PAUSE_FROM .. PAUSE_TO, local time; empty or equal: none). Inside the window a
+    generation waits for its end; a window across midnight works (23:00 .. 07:00)."""
+    a, b = _minutes(getattr(config, "PAUSE_FROM", "")), _minutes(getattr(config, "PAUSE_TO", ""))
+    if a is None or b is None or a == b:
+        return 0.0
+    t = time.localtime(now)
+    now_s = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec
+    start, end = a * 60, b * 60
+    if start < end:
+        return float(end - now_s) if start <= now_s < end else 0.0
+    return float(86400 - now_s + end) if now_s >= start else (float(end - now_s) if now_s < end else 0.0)
+
+
+def _rest_remaining() -> float:
     delay = int(getattr(config, "GEN_PAUSE", 0) or 0)
     if delay <= 0 or _last_done is None:
         return 0.0
     return max(0.0, delay - (time.monotonic() - _last_done))
+
+
+def remaining() -> float:
+    """Seconds still to wait before the next generation (0: none, no pause set). The longest of: the rest of GEN_PAUSE
+    since the last generation, the pause asked from the status bar, the quiet hours."""
+    return max(_rest_remaining(), manual_remaining(), night_remaining())
+
+
+def state() -> dict:
+    """What pause is in force now, for /api/system and the header: remaining seconds, where they come from, the manual
+    pause choices and the quiet hours."""
+    return {"remaining": round(remaining(), 1), "rest": round(_rest_remaining(), 1),
+            "manual": round(manual_remaining(), 1), "night": round(night_remaining(), 1),
+            "manual_choices": list(getattr(config, "MANUAL_PAUSE_CHOICES", ())),
+            "from": getattr(config, "PAUSE_FROM", ""), "to": getattr(config, "PAUSE_TO", "")}
+
+
+def skip(job_id: str) -> bool:
+    """«Passer la pause»: the job stops waiting its pause now (the pause asked from the status bar is dropped too). True
+    when it was waiting one, False otherwise."""
+    from . import jobs
+    job = jobs.JOBS.get(job_id)
+    if job is None or getattr(job, "phase", "") != "pause":
+        return False
+    _skipped.add(job_id)
+    skip_manual()
+    return True
 
 
 def waited() -> list[float]:
@@ -58,6 +131,7 @@ async def before_generation(job) -> float:
     nothing to wait for."""
     if job is None or getattr(job, "stop_after", False):
         return 0.0
+    _skipped.discard(job.id)
     left = remaining()
     if left < MIN_REST:
         return 0.0
@@ -68,7 +142,7 @@ async def _unload() -> None:
     """The models out of the video memory and the RAM: COMFY.free, then the worker process itself when it still holds
     more than its share of the RAM (memory.worker_ram_share: 0.35 on 32 GB; a 20+ GB model leaves torch's arenas
     behind). A failed unload is logged, never fatal: the pause and the generation after it go on."""
-    from . import console, memory, sysinfo
+    from . import console, jobs, memory, sysinfo
     from .engine.comfy import COMFY
     try:
         await COMFY.free()
@@ -78,7 +152,8 @@ async def _unload() -> None:
     if config.ENGINE == "remote" or not COMFY.pid or COMFY.proc is None:
         return
     held, ram = sysinfo.process_ram(COMFY.stats_pid), sysinfo.ram()
-    if held and ram and held > ram["total"] * memory.worker_ram_share(ram["total"]):
+    bloated = bool(held and ram and held > ram["total"] * memory.worker_ram_share(ram["total"]))
+    if bloated or jobs._stale_reason():   # RAM left or video memory still held after free() (plan P1/P4): a fresh process
         try:
             await COMFY.stop()   # a fresh process after the pause; ensure() starts it again at the next generation
         except Exception as e:  # noqa: BLE001
@@ -89,19 +164,23 @@ async def _wait(job, left: float) -> float:
     delay = int(getattr(config, "GEN_PAUSE", 0) or 0)
     t0 = time.monotonic()
     job.phase = "pause"
-    job.progress["pause"] = {"seconds": round(left, 1), "total": delay, "remaining": round(left, 1)}
+    job.progress["pause"] = {"seconds": round(left, 1), "total": delay, "remaining": round(left, 1), "manual": 0.0, "night": 0.0}
     try:
         await _unload()
-        while left > 0 and not getattr(job, "stop_after", False):
-            step = min(1.0, left)
-            await asyncio.sleep(step)
-            left -= step
-            job.progress["pause"]["remaining"] = max(0.0, round(left, 1))
+        while True:
+            if getattr(job, "stop_after", False) or job.id in _skipped:
+                break
+            left = remaining()   # the quiet hours, the manual pause and a skip can change it while it waits
+            if left <= 0:
+                break
+            job.progress["pause"].update(remaining=round(left, 1), manual=round(manual_remaining(), 1), night=round(night_remaining(), 1))
+            await asyncio.sleep(min(0.5, left))
         took = round(time.monotonic() - t0, 1)
         _waits.append(took)
         del _waits[:-50]
         return took
     finally:
+        _skipped.discard(job.id)
         job.progress.pop("pause", None)
         if getattr(job, "status", "") == "running":
             job.phase = "loading"

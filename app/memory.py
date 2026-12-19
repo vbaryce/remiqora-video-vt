@@ -45,6 +45,8 @@ LOW_VRAM_BELOW = 12.0    # GB: less than this: the low profile (--lowvram + --re
 LOW_RAM_GB = 36.0        # GB: RAM at or under this is tight (32 GB machines): a lower worker restart threshold
 CPU_WRITER_CTX = 8192    # tokens: the CPU writer's context (half of the default 16384: the KV cache stays in the RAM)
 PARALLEL_HEADROOM_GB = 6.0   # GB of free RAM kept above the loaded model before the CPU writer may run beside it
+VRAM_FREE_SHARE = 0.05   # before a scene of a low/cpu profile: under this part of the card free -> restart the worker once
+VRAM_LEFT_GB = 0.5       # video memory the worker may still hold after free() (cold) before it is restarted (fragmentation)
 SPLIT = re.compile(r"^split:(\d{1,3})$")
 _FLAG = re.compile(r"""["'](--[a-z0-9][a-z0-9-]*)["']""")
 VRAM_GROUP = {"--lowvram", "--novram", "--cpu", "--highvram", "--gpu-only"}   # mutually exclusive in the core
@@ -183,6 +185,31 @@ def writer_parallel(prof: Optional[dict] = None, ram: Optional[dict] = None, une
         return False
     free = float(ram["total"]) - float(ram["used"])
     return free > float(unet_gb or 0.0) + PARALLEL_HEADROOM_GB
+
+
+def vram_low(vram: Optional[dict]) -> bool:
+    """The card is (almost) full: under VRAM_FREE_SHARE of it free, as nvidia-smi tells (plan P4). False where the
+    card can't be read."""
+    if not vram or not vram.get("total"):
+        return False
+    return (float(vram["total"]) - float(vram["used"])) / float(vram["total"]) < VRAM_FREE_SHARE
+
+
+def worker_stale(prof: Optional[dict] = None, ram: Optional[dict] = None, held: Optional[float] = None,
+                 vram: Optional[dict] = None, worker_vram: Optional[float] = None) -> Optional[str]:
+    """Why a COLD local worker (no model in memory: after free(), a pause, the encoder pass ahead) is better restarted
+    before the next generation instead of loading into it (plan P4): "ram" - it still holds over its share of the RAM
+    (worker_ram_share: torch's arenas); "vram" - it still holds video memory after unloading (`worker_vram` GB of its
+    own over VRAM_LEFT_GB, from the GPU counters) or, when its own share isn't known, the card has under
+    VRAM_FREE_SHARE of it free (fragmentation, nvidia-smi). None - it may load."""
+    p = prof or profile()
+    if ram and held and float(held) > float(ram["total"]) * p["worker_ram_share"]:
+        return "ram"
+    if worker_vram is not None:
+        return "vram" if float(worker_vram) > VRAM_LEFT_GB else None
+    if vram_low(vram):
+        return "vram"
+    return None
 
 
 def signature(prof: Optional[dict] = None) -> tuple:

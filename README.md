@@ -462,6 +462,22 @@ On a clean Windows 11 install, Smart App Control may switch itself on after a fe
 
 ---
 
+## Low memory PCs: 8 GB VRAM / 32 GB RAM
+
+The studio still works on a 16 GB card and 62 GB of RAM as before; a smaller PC picks the other settings by itself:
+
+- **Memory profile** («Settings» → «General»): `auto` picks `cpu` under 6 GB of VRAM, `low` for 6–12 GB, `high` from 12 GB. `low` starts the engine with `--lowvram` (text encoders in the RAM, the model loaded in parts), keeps a margin of VRAM for the system and runs the writer on the CPU; `high` is the old behaviour. Keys: `OFFLOAD_MODE`, `WRITER_DEVICE`, `TEXT_ENCODER_DEVICE`, `VRAM_BUDGET_GB`.
+- **Page file and RAM**: a 21 GB model asks Windows for up to twice its size of commit; make the page file 24–32 GB. The setup checks the RAM and warns under 32 GB; «Settings» and the header panel show VRAM, RAM, commit and the page file.
+- **Writer and worker**: after a text job the writer stays up for `LLM_KEEP_ALIVE` seconds (0 by default; useful in CPU mode), and the worker unloads its models while the writer works. On a crowded card a cold worker or a nearly full card in the low profile restarts the engine before the scene.
+- **Pause and quiet hours**: `GEN_PAUSE` (0–20 min) unloads the models between generations; `PAUSE_FROM` / `PAUSE_TO` (HH:MM, e.g. 23:00 … 07:00, across midnight too) hold new generations; the header pause (15 min / 30 min / 1 h) holds the next one. «Skip the pause» lets a waiting job go on (`POST /api/pause`, `POST /api/pause/skip`, `POST /api/jobs/{id}/skip-pause`). A scene from the cache causes neither a pause nor an unload.
+- **Out of memory**: a job that runs out of memory unloads the models and retries once; if it fails again it stops, and a video scene falls back to the `draft` size instead of losing the whole video.
+- **Scene journal**: `data/scene_log.jsonl` keeps the last rows for each scene (job, model, size, frames, LoRA, seconds, cold start, mode, peak VRAM/RAM, retries, error); `/api/system` also gives `pause` and `commit`. Checks: `python tools/test_p4.py`, `python tools/test_p5.py`, plus `tools/test_memory.py`, `tools/test_pauses.py`, `tools/test_p2llm.py`.
+- **Desktop setup and help**: the setup checks the RAM too; the in-app help and «Settings» describe the new settings.
+
+A real 8 GB / 32 GB measurement was not done in the build environment: compare the figures in `data/scene_log.jsonl` on the target PC with the 16 GB numbers.
+
+---
+
 ## ⚙ Configuration (.env)
 
 The installer writes the selected model directory into `.env`. Paths and folders can also be changed on the **Models** page: they are saved to `data\settings.json` and apply without a restart. To configure manually, set at least the weights folder:
@@ -481,6 +497,7 @@ RIFE_BIN=D:\tools\rife\rife-ncnn-vulkan.exe
 - `COMFY_DIR`, `COMFY_PYTHON`: the engine. By default it is our own `engine\` from `install.bat`; Comfy Desktop's is the fallback.
 - `LLAMA_SERVER_BIN`, `LLM_DIRS`, `LLM_MODEL`, `LLM_CTX`: the writer.
 - `FFMPEG`, `FFPROBE`, `RIFE_BIN`, `RTX_VSR`: the tools. ffmpeg on PATH is enough.
+- `LLM_KEEP_ALIVE`, `GEN_PAUSE`, `PAUSE_FROM`, `PAUSE_TO`, `OFFLOAD_MODE`, `WRITER_DEVICE`, `TEXT_ENCODER_DEVICE`, `VRAM_BUDGET_GB`: the memory profile for 8 GB / 32 GB, the pause and the quiet hours (see above).
 - `HOST`, `PORT`: `127.0.0.1:8810` by default. The app has no authentication, so do not expose it outside a trusted network.
 
 The full list with comments is in [`.env.example`](.env.example) and in the app's help («Settings in .env»).
@@ -496,4 +513,5 @@ The full list with comments is in [`.env.example`](.env.example) and in the app'
 - With people in the frame, chains are kept short (the face drifts over long continuations).
 - 1080p / 4K through RTX Video and HDR10 need `rtx_vsr` with NVIDIA's RTX Video SDK files. They are not in git: the installer carries them, from source `tools\rtxvsr\build.ps1` builds them.
 - Without NVIDIA RTX Video (another GPU, or a build without its files) 1080p / 4K are scaled by ffmpeg (lanczos) instead, and there is no HDR10.
+- 8 GB VRAM / 32 GB RAM: the profiles, pause, journal and memory fallbacks are in place and covered by tests, but no real measurement was made on such a card here; the signed installer and Linux/macOS support are still out of scope.
 - The installer is not signed yet: Windows shows a SmartScreen warning, and Smart App Control may block unsigned files (see above).

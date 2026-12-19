@@ -7,3 +7,7 @@ class EngineError(Exception):
 
 class Interrupted(EngineError):
     pass
+
+
+class OutOfMemory(EngineError):
+    """A scene did not fit in the video memory even after freeing what was in it (jobs.shoot, plan P4)."""

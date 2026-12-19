@@ -190,6 +190,12 @@ except ValueError:
     GEN_PAUSE = 0
 if GEN_PAUSE not in GEN_PAUSE_CHOICES:
     GEN_PAUSE = 0
+# Quiet hours (plan P5): no generation starts inside this local-time window, HH:MM (for example 23:00 .. 07:00; a window
+# across midnight works). Empty = off. A wait in the window can be skipped like any pause. Manual pause choices (seconds):
+# the pause asked from the status bar. Also on «Settings» → «General».
+PAUSE_FROM = os.environ.get("PAUSE_FROM", "").strip()
+PAUSE_TO = os.environ.get("PAUSE_TO", "").strip()
+MANUAL_PAUSE_CHOICES = (900, 1800, 3600)   # 15 min, 30 min, 1 h
 
 OUTPUT_DIR = ROOT / "outputs"
 DATA_DIR = ROOT / "data"
