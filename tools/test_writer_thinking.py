@@ -41,8 +41,9 @@ SCHEMA = {"type": "object", "properties": {"title_ru": {"type": "string"},
           "required": ["title_ru", "scenes"], "additionalProperties": False}
 REASONING = "Думаю о рассвете. " * 40   # 40 pieces, streamed one by one
 
-# what the fake server answers: mode, and the requests it got
-S = {"mode": "reasoning", "bodies": [], "replies": []}
+# what the fake server answers: mode, and the requests it got; prompt_tokens: the input_tokens route's answer (None: 404);
+# fit: when set, a request whose max_tokens is over fit["room"] gets llama-server's exceed-context-size 400
+S = {"mode": "reasoning", "bodies": [], "replies": [], "prompt_tokens": None, "fit": None}
 
 
 def _chunks(s: str, n: int) -> list[str]:
@@ -53,21 +54,37 @@ class Fake(BaseHTTPRequestHandler):
     def log_message(self, *a):  # quiet
         pass
 
+    def _send(self, code: int, obj: dict) -> None:
+        out = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/input_tokens"):   # llama-server's prompt token count of a messages array
+            if S.get("prompt_tokens") is None:
+                self._send(404, {"error": {"message": "File Not Found"}})
+            else:
+                self._send(200, {"input_tokens": S["prompt_tokens"], "object": "response.input_tokens"})
+            return
         S["bodies"].append(body)
+        fit = S.get("fit")
+        if fit and body.get("max_tokens", 0) > fit["room"]:   # the context cannot take this request
+            n_ctx = fit["prompt"] + fit["room"] + client.CONTEXT_RESERVE
+            self._send(400, {"error": {"code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": fit["prompt"], "n_ctx": n_ctx,
+                                       "message": f"request ({fit['prompt']} tokens) exceeds the available context size ({n_ctx} tokens), try increasing it"}})
+            return
         mode = S["replies"].pop(0) if S["replies"] else S["mode"]
+        finish = "length" if mode in ("cut", "broken") else "stop"   # «broken»: a plain cut at stop, as a model that loops
         answer = json.dumps(ANSWER, ensure_ascii=False)
-        if mode == "broken":
+        if mode in ("broken", "cut"):
             answer = answer[:25]
         if not body.get("stream"):
             msg = {"content": answer, "reasoning_content": REASONING}
-            out = json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(out)))
-            self.end_headers()
-            self.wfile.write(out)
+            self._send(200, {"choices": [{"message": msg, "finish_reason": finish}]})
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -88,7 +105,7 @@ class Fake(BaseHTTPRequestHandler):
                 time.sleep(0.03)
             for piece in _chunks(answer, 9):
                 send({"content": piece})
-        send({}, "stop")
+        send({}, finish)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
@@ -119,12 +136,12 @@ def main() -> None:
     gguf.write_bytes(b"x" * 10)
     m = client.LlmModel(id="t/fake", name="fake", path=gguf, size_gb=0, mmproj=None, source="test")
 
-    async def call(cache_dir: Path, progress=None, step="script", **kw):
+    async def call(cache_dir: Path, progress=None, step="script", max_tokens=900, **kw):
         config.LLM_CACHE = cache_dir
         cache_dir.mkdir(parents=True, exist_ok=True)
         client.think_into(progress)
         c = client.Client(m)
-        d = await c.chat_json("You write.", "Coffee at dawn.", SCHEMA, temperature=0.8, seed=5, max_tokens=900, step=step, **kw)
+        d = await c.chat_json("You write.", "Coffee at dawn.", SCHEMA, temperature=0.8, seed=5, max_tokens=max_tokens, step=step, **kw)
         return c, d
 
     print("plain vs streamed")
@@ -234,6 +251,72 @@ def main() -> None:
     except client.LLMError as e:
         ok("дважды" in str(e) or "twice" in str(e), "twice cut: «дважды оборвала ответ»")
     ok(not list((tmp / "f").glob("*")), "twice cut: nothing cached")
+
+    print("thinking room and the writer's context")
+    from app import memory
+    ctx0, tok0 = memory.writer_ctx, S["prompt_tokens"]
+    memory.writer_ctx = lambda prof=None: 8192
+
+    S["replies"], S["prompt_tokens"] = [], None
+    c, d = asyncio.run(call(tmp / "r", Progress()))
+    ok(d == ANSWER and S["bodies"][-1]["max_tokens"] == 900 + client.THINK_ROOM, "the answer's max_tokens gets THINK_ROOM on top")
+
+    S["replies"], S["prompt_tokens"] = ["cut"], None
+    n = len(S["bodies"])
+    c, d = asyncio.run(call(tmp / "s", Progress()))
+    first, second = S["bodies"][n], S["bodies"][n + 1]
+    ok(d == ANSWER and c.retries == 1 and c.calls == 2 and first["max_tokens"] == 900 + client.THINK_ROOM
+       and second["max_tokens"] == 2 * (900 + client.THINK_ROOM) and second["seed"] == 5 + 7919,
+       "a cut answer (finish_reason length): the retry gets more room and another seed")
+    S["replies"] = []
+
+    S["prompt_tokens"] = 5000
+    c, d = asyncio.run(call(tmp / "t", Progress(), use_cache=False))
+    ok(d == ANSWER and S["bodies"][-1]["max_tokens"] == 900 + client.THINK_ROOM, "the prompt's count fits: the whole budget")
+    c, d = asyncio.run(call(tmp / "u", Progress(), use_cache=False, max_tokens=3000))
+    ok(d == ANSWER and S["bodies"][-1]["max_tokens"] == 8192 - 5000 - client.CONTEXT_RESERVE, "the context caps the budget to what the prompt leaves")
+    S["prompt_tokens"] = 8100
+    n = len(S["bodies"])
+    try:
+        asyncio.run(call(tmp / "v", Progress(), use_cache=False))
+        ok(False, "a prompt too long for the context: an error")
+    except client.LLMError as e:
+        msg = str(e).lower()
+        ok(("context" in msg or "контекст" in msg) and len(S["bodies"]) == n,
+           "a prompt too long for the context: a clear error, no request")
+    S["prompt_tokens"] = None
+
+    S["fit"] = {"prompt": 3000, "room": 1100}
+    n = len(S["bodies"])
+    c, d = asyncio.run(call(tmp / "w", Progress(), use_cache=False))
+    ok(d == ANSWER and c.calls == 1 and c.retries == 0 and len(S["bodies"]) == n + 2
+       and S["bodies"][n]["max_tokens"] == 900 + client.THINK_ROOM and S["bodies"][n + 1]["max_tokens"] == 1100,
+       "the server's exceed-context-size error: the call goes again with the room it names")
+    S["fit"] = None
+    memory.writer_ctx, S["prompt_tokens"] = ctx0, tok0
+
+    print("a cut batch is split")
+    from app.llm import writer
+
+    class CutOnce:
+        def __init__(self):
+            self.batches = []
+
+        async def chat_json(self, system, user, schema, **kw):
+            want = schema["properties"]["scenes"]["minItems"]
+            self.batches.append((want, kw.get("max_tokens")))
+            if want > 2:
+                raise client.CutError("cut its answer short twice")
+            return {"scenes": [{"shot": "perform", "ru": f"Сцена {i + 1}.", "beats_en": ["She turns to the camera."],
+                                "framing": "medium", "camera": "static", "sound_en": "", "place_en": "A dark stage."} for i in range(want)]}
+
+    slots = [{"seconds": 5.0, "part": "verse", "loud": False, "chorus": False, "sung": [], "voice": 0.0} for _ in range(4)]
+    plan = writer.new_clip_plan("Idea", "one", "", {"song": "s", "name": "Song", "from": 0.0, "to": 20.0, "bpm": 120.0, "bar_s": 2.0},
+                                 slots, seed=1, model="m")
+    stub = CutOnce()
+    asyncio.run(writer._rewrite(stub, plan, [0, 1, 2, 3], {}, "Write these scenes.", 11))
+    ok(stub.batches == [(4, 500 * 4 + 200), (2, 500 * 2 + 200), (2, 500 * 2 + 200)], "the batch cut twice: two smaller calls")
+    ok(all(s.get("ru") and s.get("source") == "llm" for s in plan["scenes"]), "both halves write their scenes")
 
     print("the job's context")
     from app import jobs

@@ -61,6 +61,21 @@ class LLMError(Exception):
     pass
 
 
+class CutError(LLMError):
+    """The answer was cut by the token limit twice (broken JSON): the caller may ask for smaller parts."""
+
+
+# A thinking model (Gemma 4 reasons even with thinking off: ~800-1200 tokens of reasoning_content) spends tokens on its
+# hidden reasoning before the JSON; `max_tokens` at every call is the answer's own budget and this room is added on top.
+# The context caps the request: the prompt's exact tokens come from llama-server's input_tokens route, and a server that
+# refuses a request says the counts in its error («request (N tokens) exceeds the available context size (M tokens)»).
+THINK_ROOM = 1400
+CONTEXT_RESERVE = 128     # tokens kept free in the context for the template's tail and the EOS
+MIN_GEN_TOKENS = 256      # less room than this for the answer: the prompt does not fit the writer's context
+INPUT_TOKENS = "/v1/chat/completions/input_tokens"
+_CTX_ERROR = re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
+
+
 # Every text field gets a length cap in the schema, so llama-server's grammar closes it there: a model can get stuck
 # inside one string until max_tokens runs out (Mistral-Small 24B on a world description, gemma on a look, 2026-10-22),
 # and the answer is cut JSON. Caps in characters, generous: a Russian field is longer than its English twin.
@@ -434,6 +449,28 @@ def _post(path: str, body: dict, timeout: float = 600) -> dict:
         raise LLMError(f"llama-server {e.code}: {e.read().decode('utf-8', 'replace')[:500]}") from e
 
 
+def prompt_tokens(body: dict) -> Optional[int]:
+    """The exact prompt tokens of a chat request (llama-server's /v1/chat/completions/input_tokens; images included),
+    None when the server can't tell (an older build without the route, the cloud writer)."""
+    if cloud():
+        return None
+    try:
+        r = _post(INPUT_TOKENS, {"model": body.get("model"), "messages": body.get("messages")}, timeout=60)
+        n = r.get("input_tokens")
+        return int(n) if isinstance(n, (int, float)) and int(n) > 0 else None
+    except Exception:  # noqa: BLE001 - an optional count is never a reason to fail the call
+        return None
+
+
+def _context_room(message: str) -> Optional[int]:
+    """How many tokens for the answer the server's «exceeds the available context size» error leaves, else None."""
+    m = _CTX_ERROR.search(message or "")
+    if not m:
+        return None
+    room = int(m.group(2)) - int(m.group(1)) - CONTEXT_RESERVE
+    return room if room >= MIN_GEN_TOKENS else None
+
+
 # ---------- the writer's thinking, live ----------
 # A job's writer calls stream (`stream: true`): the model's reasoning (llama-server's `reasoning_content`, or a
 # <think> block left in the content) goes into job.progress["thinking"] a couple of times a second, the answer is
@@ -666,25 +703,49 @@ class Client:
         if imgs:
             content = [{"type": "text", "text": user}] + [
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b}"}} for mime, b in imgs]
-        body = {
-            "model": self.model.name, "temperature": temperature, "seed": seed, "max_tokens": max_tokens, "top_p": 0.95,
+        base = {
+            "model": self.model.name, "temperature": temperature, "top_p": 0.95,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": capped(schema)}},
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        # a cut answer (the token limit hit, broken JSON) is asked once more with another seed before it is an error
+        # The answer gets max_tokens + THINK_ROOM; what the writer's context leaves after the prompt caps it (the exact
+        # count from input_tokens; the server's own error as the fallback). Neither is a part of the cache key.
+        budget = int(max_tokens) + THINK_ROOM
+        room: Optional[int] = None
+        prompt = prompt_tokens(base)
+        if prompt is not None:
+            from .. import memory
+            ctx = memory.writer_ctx()
+            room = ctx - prompt - CONTEXT_RESERVE
+            if room < MIN_GEN_TOKENS:
+                raise LLMError(i18n.L(f"Промт не помещается в контекст сценариста: {prompt} токенов из {ctx}. Попробуйте ещё раз или другую модель.",
+                                      f"The prompt does not fit the writer's context: {prompt} tokens of {ctx}. Try again or another model."))
+            budget = min(budget, room)
+        # a cut answer (the token limit hit, broken JSON) is asked once more with another seed and more room before it is
+        # an error (CutError: the caller may split the work into smaller parts)
         thought = ""
         for attempt in (1, 2):
-            t0 = time.time()
-            if thoughts and not cloud():   # streamed: the same request, its thinking shown as it comes
-                thoughts.begin()
+            while True:
+                body = {**base, "seed": seed if attempt == 1 else seed + 7919, "max_tokens": budget}
+                t0 = time.time()
                 try:
-                    d = await asyncio.to_thread(_post_stream, "/v1/chat/completions", body, thoughts.piece)
-                finally:
-                    thoughts.end()
-                thought = d["choices"][0]["message"].get("reasoning_content") or ""
-            else:
-                d = await asyncio.to_thread(_post, "/v1/chat/completions", body)
+                    if thoughts and not cloud():   # streamed: the same request, its thinking shown as it comes
+                        thoughts.begin()
+                        try:
+                            d = await asyncio.to_thread(_post_stream, "/v1/chat/completions", body, thoughts.piece)
+                        finally:
+                            thoughts.end()
+                        thought = d["choices"][0]["message"].get("reasoning_content") or ""
+                    else:
+                        d = await asyncio.to_thread(_post, "/v1/chat/completions", body)
+                except LLMError as e:
+                    fits = _context_room(str(e))
+                    if fits is not None and fits < budget:   # the server said what its context leaves: ask again with it
+                        budget = room = fits
+                        continue
+                    raise
+                break
             self.calls += 1
             self.seconds += time.time() - t0
             choice = d["choices"][0]
@@ -703,10 +764,13 @@ class Client:
                            else i18n.L(f"ответила не JSON ({e})", f"answered not in JSON ({e})"))
                     start = i18n.L(f"Начало ответа: {text[:300]}", f"The answer's start: {text[:300]}")
                 if attempt == 2:
-                    raise LLMError(i18n.L(f"{self.model.name} дважды оборвала ответ: {why}. Попробуйте ещё раз или другую модель. {start}",
+                    raise CutError(i18n.L(f"{self.model.name} дважды оборвала ответ: {why}. Попробуйте ещё раз или другую модель. {start}",
                                           f"{self.model.name} cut its answer short twice: {why}. Try again or another model. {start}")) from e
                 self.retries += 1
-                body = {**body, "seed": seed + 7919}
+                if cut:   # the limit cut it: more room for the next try, up to what the context leaves
+                    budget = max(budget * 2, budget + 1500)
+                    if room is not None:
+                        budget = min(budget, room)
         cache.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         if thoughts and thought.strip():   # a job's thinking, beside the answer, not in it: the cached answer stays what it was
             try:

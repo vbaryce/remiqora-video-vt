@@ -617,12 +617,17 @@ async def _write(job, req: Autopilot, pid: Optional[str], note: str) -> str:
     """The clip's project (made now, or the one whose writer failed) and its script: the scenes cut on the song, the
     treatment, the hero (described from the photo), every scene written. -> the project's id."""
     start, seconds = window(req.song, req.length, req.seconds, req.start)
+    # the same seed after a failure: the writer's finished calls come back from the LLM cache, only the missing ones run
+    prev = (projects.load(pid).get("autopilot") or {}) if pid else {}
+    seed = int(prev["seed"]) if isinstance(prev.get("seed"), (int, float)) else random.randrange(100000)
+    nr = _clip_req(req, start, seconds)
+    nr.seed = seed
     try:
-        pid, write, _, _ = clip_api.start_clip(_clip_req(req, start, seconds), pid)
+        pid, write, _, _ = clip_api.start_clip(nr, pid)
     except HTTPException as e:
         raise EngineError(str(e.detail)) from e
     job.params["project"] = pid
-    _state(pid, req=req.model_dump(), window=[start, seconds], done=["words"], stage="write", started=time.time())
+    _state(pid, req=req.model_dump(), window=[start, seconds], done=["words"], stage="write", started=time.time(), seed=seed)
     await write(job)
     cur = projects.load(pid)
     if req.script == "own":   # the skeleton, saved by the clip's own run: the user writes on the board («Написать остальные»)
@@ -663,6 +668,8 @@ async def _write_story(job, req: Autopilot, pid: Optional[str]) -> str:
             _state(pid, req=req.model_dump(), done=[], stage="write", started=time.time())
         return pid
     if pid is None:
+        if nr.seed < 0:
+            nr.seed = random.randrange(100000)   # kept in the project: «Продолжить» reuses its cached writer calls
         proj = story.create(nr, model)
         pid = proj["id"]
         proj["name"] = nr.idea.strip()[:60]
@@ -670,6 +677,9 @@ async def _write_story(job, req: Autopilot, pid: Optional[str]) -> str:
         job.params["project"] = pid
         _state(pid, req=req.model_dump(), done=[], stage="write", started=time.time())
     cur = projects.load(pid)
+    if nr.seed < 0:   # «Продолжить» after the writer failed: the seed the project was made with
+        saved = cur["settings"].get("seed")
+        nr.seed = int(saved) if isinstance(saved, (int, float)) and int(saved) >= 0 else random.randrange(100000)
     if not (cur.get("plan") or {}).get("scenes"):
         job.progress["stage"] = "writing"
         await story.write(pid, story.plan_for(nr, model, cur["settings"].get("photo")), nr.mode)

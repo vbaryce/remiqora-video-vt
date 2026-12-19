@@ -570,8 +570,20 @@ async def _rewrite(llm: client.Client, plan: dict, indices: list[int], why: dict
             + "\n\nScenes that stay as they are:\n" + (_context(plan, want) or "(none)")
             + f"\n\n{how}\n" + current + (f"\n\nProblems to fix:\n{problems}" if problems else "")
             + f"\n\nAnswer with scenes {', '.join(str(i + 1) for i in sorted(want))} (field scene = its number).")
-    d = await llm.chat_json(_system(plan), user, schema, temperature=1.0 if different else 0.8, seed=seed,
-                            max_tokens=500 * len(want) + 200)
+    try:
+        d = await llm.chat_json(_system(plan), user, schema, temperature=1.0 if different else 0.8, seed=seed,
+                                max_tokens=500 * len(want) + 200)
+    except client.CutError:
+        if len(want) < 2:
+            raise
+        # the answer was cut twice even with all the room the writer's context leaves (CPU writer: 8192 tokens): write
+        # these scenes in two smaller calls, each with enough room for its own answer
+        order = sorted(want)
+        mid = len(order) // 2
+        for part in (order[:mid], order[mid:]):
+            await _rewrite(llm, plan, part, {i: why.get(i, []) for i in part}, how, seed + 1,
+                           different=different, ru_only=ru_only)
+        return
     got = d.get("scenes", [])
     order = sorted(want)
     numbers = [int(s.get("scene", 0)) - 1 for s in got]
