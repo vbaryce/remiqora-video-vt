@@ -9,6 +9,8 @@ pass ahead (jobs.encode_ahead) is not a generation: it neither waits nor starts 
 
 The pause is counted from the end of the last generation: time the studio spends between two generations on its own
 (the clip's checks, a voice measurement, the assembly) counts towards it, and the models are unloaded for what is left.
+There is no pause after the last generation: jobs.worker calls clear_rest when its queue is empty, so the rest never
+outlives the series and a job the user launches by hand starts at once (its first generation never waits the pause).
 """
 from __future__ import annotations
 
@@ -45,6 +47,12 @@ def reset() -> None:
     _last_done = None
     _manual_until = None
     _skipped.clear()
+
+
+def clear_rest() -> None:
+    """The queue is empty: the last generation leaves no pause (the countdown stops, the next job starts at once)."""
+    global _last_done
+    _last_done = None
 
 
 def manual_remaining() -> float:

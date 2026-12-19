@@ -18,14 +18,26 @@ function humanize(detail: unknown): string {
   }).join('\n')
 }
 
-export async function api<T = any>(url: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function api<T = any>(url: string, opts: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
   const isForm = opts.body instanceof FormData
-  const r = await fetch(url, {
-    method: opts.method,
-    // the server answers in the page's language (app/i18n.py)
-    headers: { 'X-Lang': currentLocale(), ...(isForm ? {} : { 'Content-Type': 'application/json' }) },
-    body: opts.body ? (isForm ? (opts.body as FormData) : JSON.stringify(opts.body)) : undefined,
-  })
+  // timeoutMs: an answer that never comes is an error, not a page left forever on its loading text
+  const ctrl = opts.timeoutMs ? new AbortController() : null
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs) : undefined
+  let r: Response
+  try {
+    r = await fetch(url, {
+      method: opts.method,
+      // the server answers in the page's language (app/i18n.py)
+      headers: { 'X-Lang': currentLocale(), ...(isForm ? {} : { 'Content-Type': 'application/json' }) },
+      body: opts.body ? (isForm ? (opts.body as FormData) : JSON.stringify(opts.body)) : undefined,
+      signal: ctrl ? ctrl.signal : undefined,
+    })
+  } catch (e) {
+    if (ctrl && ctrl.signal.aborted) throw new Error(t('misc.timeout'))
+    throw e
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
   if (!r.ok) {
     let msg = r.statusText, detail: unknown
     try {

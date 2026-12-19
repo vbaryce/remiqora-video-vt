@@ -19,7 +19,14 @@ const err = ref('')
 const page = ref<HTMLElement | null>(null)
 const val = (e: Event) => (e.target as HTMLInputElement).value
 
-async function load() { try { snap.value = await api('/api/app-settings'); err.value = '' } catch (e) { err.value = (e as Error).message } }
+// 15 s at most, then one retry: a slow or lost answer shows an error with «Retry», not «Reading the settings…» forever
+async function load() {
+  try { snap.value = await api('/api/app-settings', { timeoutMs: 15000 }); err.value = '' }
+  catch {
+    try { snap.value = await api('/api/app-settings', { timeoutMs: 15000 }); err.value = '' }
+    catch (e) { err.value = (e as Error).message || t('settings.readFailed') }
+  }
+}
 // one place saves: the server answers with the page's view again
 async function setting(values: Record<string, unknown>) {
   try { snap.value = await post('/api/app-settings', { values }); err.value = '' } catch (e) { err.value = (e as Error).message }
@@ -97,7 +104,8 @@ onUnmounted(() => clearTimeout(timer))
 <template>
   <div ref="page" class="settings-general">
     <p v-if="!snap && !err" class="muted">{{ t('settings.loading') }}</p>
-    <div v-if="err" class="warn-line" role="alert"><Icon name="warn" :size="14" />{{ err || t('settings.readFailed') }}</div>
+    <div v-if="err" class="warn-line" role="alert"><Icon name="warn" :size="14" />{{ err || t('settings.readFailed') }}
+      <button type="button" class="btn" @click="load">{{ t('common.retry') }}</button></div>
     <template v-if="snap">
       <!-- Движок -->
       <section class="m-card" aria-labelledby="set-engine">

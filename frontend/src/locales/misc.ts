@@ -1,7 +1,7 @@
 // Small things: App.vue, Banners, SidePanel, the store's and the API's messages, the models' credits (lib/credits.ts).
 export default {
   ru: {
-    loadFailed: 'Не удалось загрузить: {msg}',
+    loadFailed: 'Не удалось загрузить: {msg}', timeout: 'Сервер не ответил вовремя',
     // a failed job (lib/store.ts jobFailed) and the banners
     jobErrorIn: '«{name}»: {what} — ошибка: {err}', jobError: '{what} — ошибка: {err}', jobFailed: 'задача не удалась', bannerOpen: 'Открыть',
     noLlamaServer: 'Нет llama-server.exe: сценарист не запустится. Положите сборку llama.cpp в tools\\llama, установите LM Studio (студия возьмёт её движок) или укажите путь в «Настройки»',
@@ -37,7 +37,7 @@ export default {
     },
   },
   en: {
-    loadFailed: 'Could not load: {msg}',
+    loadFailed: 'Could not load: {msg}', timeout: 'The server did not answer in time',
     jobErrorIn: '«{name}»: {what} failed: {err}', jobError: '{what} failed: {err}', jobFailed: 'the job failed', bannerOpen: 'Open',
     noLlamaServer: 'No llama-server.exe: the writer will not start. Put a llama.cpp build into tools\\llama, install LM Studio (the studio takes its engine) or set the path in «Settings»',
     field: { prompt: 'Prompt', seconds: 'Length', count: 'How many', strength: 'LoRA strength', seed: 'Seed', any: 'Field' },

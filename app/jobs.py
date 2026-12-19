@@ -19,7 +19,7 @@ from .engine.comfy import COMFY, EngineError, Interrupted, output_files
 from .engine.errors import OutOfMemory
 from .llm import client as llm
 from . import loras as lora_lib
-from . import console, i18n
+from . import console, i18n, pauses
 
 
 
@@ -581,3 +581,5 @@ async def worker() -> None:
         except asyncio.CancelledError:
             pass
         _current["id"] = _current["task"] = None
+        if _queue.empty():
+            pauses.clear_rest()   # the series is over: the last generation leaves no pause, a new job starts at once

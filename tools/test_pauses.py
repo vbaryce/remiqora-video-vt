@@ -138,6 +138,25 @@ try:
 
     asyncio.run(scenario())
     ok(unloads == [1], "the models were unloaded before the countdown")
+
+    print("a series of generations: the first starts at once, a pause between them, none after the last")
+    config.GEN_PAUSE = 1
+    pauses.reset()
+    j = make_job()
+    jobs.JOBS[j.id] = j
+    jobs._current.update(id=j.id, task=None)
+    takes = []
+    for _ in range(3):
+        t0 = time.monotonic()
+        asyncio.run(e.run({"1": {}}, lambda n: None, lambda v, m, n: None))
+        takes.append(time.monotonic() - t0)
+    ok(takes[0] < 0.5, "the first generation starts at once (nothing ran before it)")
+    ok(takes[1] >= 0.8 and takes[2] >= 0.8, "each next generation waits the pause after the one before")
+    ok(pauses.remaining() > 0.0, "right after a generation the rest is on the clock")
+    pauses.clear_rest()
+    ok(pauses.remaining() == 0.0 and pauses.state()["rest"] == 0.0, "the end of the queue clears it: no pause after the last generation")
+    src = (ROOT / "app/jobs.py").read_text(encoding="utf-8")
+    ok("_queue.empty()" in src and "pauses.clear_rest()" in src, "jobs.worker clears the rest when its queue is empty")
 finally:
     pauses._unload = REAL_UNLOAD
     settings.FILE = REAL_FILE

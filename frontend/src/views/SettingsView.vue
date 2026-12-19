@@ -7,7 +7,7 @@
 // its weights by role. 2026-10-28: the nav is a tree of groups (Видео / Фото / Сценарист / Общее), every model's card
 // has the same parts - «О модели», «Веса», «Параметры» (settings.NUMBERS), «LoRA» (its own folders and files); Ref2VA
 // and the H3 LoRA sit under H3.
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onErrorCaptured, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '../components/Icon.vue'
 import FolderList from '../components/FolderList.vue'
@@ -164,7 +164,22 @@ const loraView = computed(() => {
   return null
 })
 
-async function load() { try { snap.value = await api('/api/models'); err.value = '' } catch (e) { err.value = (e as Error).message } }
+// a slow or lost answer must not leave the page on «Checking what is installed…»: 15 s at most, then one retry
+let busy = false
+async function load() {
+  if (busy) return
+  busy = true
+  try {
+    try { snap.value = await api('/api/models', { timeoutMs: 15000 }); err.value = '' }
+    catch { snap.value = await api('/api/models', { timeoutMs: 15000 }); err.value = '' }
+  } catch (e) {
+    err.value = (e as Error).message || t('models.readFailed')
+  } finally {
+    busy = false
+  }
+}
+// a broken card shows what went wrong instead of an empty page
+onErrorCaptured((e) => { err.value = (e as Error)?.message || String(e); return false })
 // MiniMax H3's licence statement: its sets download only after the tick (remembered in this browser; the server refuses without the flag)
 const H3_KEY = 'rv.h3Accepted'
 const h3Accepted = ref((() => { try { return localStorage.getItem(H3_KEY) === '1' } catch { return false } })())
@@ -244,7 +259,8 @@ function row(f: Record<string, any>) {
 <template>
   <div class="screen"><main ref="page" class="main models-page">
     <p v-if="!snap && !err" class="muted">{{ t('models.checking') }}</p>
-    <div v-else-if="!snap" class="warn-line"><Icon name="warn" :size="14" />{{ err || t('models.readFailed') }}</div>
+    <div v-else-if="!snap" class="warn-line" role="alert"><Icon name="warn" :size="14" />{{ err || t('models.readFailed') }}
+      <button type="button" class="btn" @click="load">{{ t('common.retry') }}</button></div>
     <template v-else>
       <div class="models-head"><div><div class="title-row"><h1>{{ t('models.title') }}</h1><GuideButton :guide="sel === 'general' ? 'settings' : 'models'" /></div>
           <p class="muted">{{ t('models.intro') }}</p>

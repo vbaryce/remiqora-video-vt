@@ -12,7 +12,7 @@ Settings keys (app/settings.py; «Settings» → «General»; .env):
   WRITER_DEVICE   auto | gpu | cpu | split:N. auto: gpu in the high profile, cpu in the low and cpu profiles (the
                   writer's GGUF runs in the 32 GB of RAM instead of the video memory). gpu = -ngl 99, cpu = -ngl 0,
                   split:N = -ngl N. The CPU writer (-ngl 0) gets half the context (8192 at most), a quantized KV cache,
-                  flash attention and --no-mmap (writer_ctx, writer_args), and may run beside a loaded GPU model when
+                  flash attention and loading without mmap (writer_ctx, writer_args, mmap_flag), and may run beside a loaded GPU model when
                   the free RAM is over the model's weight file + 6 GB (writer_parallel).
   LLM_KEEP_ALIVE  seconds the writer's llama-server stays up after an LLM job (0 = stopped at once, as before).
   TEXT_ENCODER_DEVICE  auto | gpu | cpu (plan P2). auto: cpu (the RAM) in the low and cpu profiles, the GPU
@@ -32,6 +32,7 @@ before. Options already in COMFY_ARGS win - a mutually exclusive option is never
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -52,6 +53,7 @@ _FLAG = re.compile(r"""["'](--[a-z0-9][a-z0-9-]*)["']""")
 VRAM_GROUP = {"--lowvram", "--novram", "--cpu", "--highvram", "--gpu-only"}   # mutually exclusive in the core
 _AUTO = object()
 _flags_cache: dict = {}
+_help_cache: dict = {}   # llama-server path -> (mtime, size, --help text)
 
 
 def writer_device_ok(value: str) -> bool:
@@ -160,17 +162,52 @@ def writer_ctx(prof: Optional[dict] = None) -> int:
     return max(512, int(ctx))
 
 
+def _server_help(server: Path) -> str:
+    """The installed llama-server's --help (stdout and stderr), cached by path, size and mtime: '' when it cannot be
+    run or read."""
+    try:
+        st = server.stat()
+    except OSError:
+        return ""
+    key = str(server)
+    hit = _help_cache.get(key)
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return hit[2]
+    text = ""
+    try:
+        r = subprocess.run([str(server), "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = (r.stdout or b"").decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - a binary that cannot run its --help is no reason to fail the writer
+        text = ""
+    _help_cache[key] = (st.st_mtime, st.st_size, text)
+    return text
+
+
+def mmap_flag(server: Optional[Path] = None) -> list[str]:
+    """The options that keep the writer's model out of mmap: --no-mmap on the llama.cpp builds that have it, --load-mode
+    none on the builds that dropped it (b11896 and later: «error: invalid argument: --no-mmap»). Read from the
+    installed llama-server's --help; empty when its help shows neither (the server then runs with its defaults)."""
+    text = _server_help(Path(server) if server else Path(config.LLAMA_SERVER_BIN))
+    if "--no-mmap" in text:
+        return ["--no-mmap"]
+    if "--load-mode" in text:
+        return ["--load-mode", "none"]
+    return []
+
+
 def writer_args(prof: Optional[dict] = None) -> list[str]:
     """Extra llama-server options of the CPU writer (plan P2): a quantized KV cache (-ctk q8_0 -ctv q8_0), flash
-    attention (-fa on) and --no-mmap when the RAM is known to be large enough (24 GB+, or unknown). The GPU writer of
-    the high profile keeps the command as it was."""
+    attention (-fa on) and loading without mmap when the RAM is known to be large enough (24 GB+, or unknown):
+    --no-mmap, or --load-mode none on the builds that dropped --no-mmap (mmap_flag reads the binary's --help). The GPU
+    writer of the high profile keeps the command as it was."""
     p = prof or profile()
     if p.get("writer_ngl", 99) > 0:
         return []
     out = ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"]
     ram = p.get("ram_gb")
     if not ram or ram >= 24.0:
-        out.append("--no-mmap")
+        out += mmap_flag()
     return out
 
 

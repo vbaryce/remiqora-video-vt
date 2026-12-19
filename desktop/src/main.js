@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, net } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { PLATFORM, resourcePaths, manifestPath } = require('./paths');
@@ -151,7 +151,10 @@ function registerIpc() {
       minVramMiB: manifest.requirements.minVramMiB,
     };
   });
-  ipcMain.handle('setup:checks', async () => runChecks({ platform: PLATFORM, manifest, needs: neededBytes(await describePlan(ctx)) }));
+  ipcMain.handle('setup:checks', async () => runChecks({
+    platform: PLATFORM, manifest, needs: neededBytes(await describePlan(ctx)),
+    altFetch: net && net.fetch ? (url, opts) => net.fetch(url, opts) : null,   // Chromium's stack: system proxy and Windows certificates
+  }));
   ipcMain.handle('setup:set-sets', async (_e, sets) => {
     await save({ sets: withNeeds(manifest, Array.isArray(sets) ? sets : []) });
   });

@@ -59,20 +59,40 @@ async function freeBytes(dir) {
   }
 }
 
-async function isOnline(fetchImpl = fetch) {
+const PROBE_HOSTS = ['https://huggingface.co', 'https://github.com'];
+
+/** One HTTP request to `url`: true when the host gave any HTTP answer (even an error status). */
+async function reachable(impl, url, timeoutMs) {
   try {
-    await fetchImpl('https://huggingface.co', { method: 'HEAD', signal: AbortSignal.timeout(6000) });
-    return true;
+    const res = await impl(url, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+    try { await res.body?.cancel(); } catch { /* no body to release */ }
+    return res.status > 0;
   } catch {
     return false;
   }
 }
 
 /**
+ * Whether the internet works for the installer. It asks github.com and huggingface.co with GET (HEAD is refused by
+ * some proxies); any HTTP answer counts. Two rounds, so a cold DNS lookup, a slow TLS start or a momentary drop does
+ * not fail the check. `altFetch` is a second implementation (Electron's net.fetch: system proxy, Windows certificates).
+ */
+async function isOnline(fetchImpl = fetch, altFetch = null) {
+  const impls = [fetchImpl, altFetch].filter((f) => typeof f === 'function');
+  for (const timeoutMs of [6000, 10000]) {
+    const probes = [];
+    for (const impl of impls) for (const host of PROBE_HOSTS) probes.push(reachable(impl, host, timeoutMs));
+    if ((await Promise.all(probes)).some(Boolean)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return false;
+}
+
+/**
  * What the first screen shows before anything is downloaded: rows and the first problem that stops the setup.
  * `needs` = { [dir]: bytes }: the tools and environments go to the install folder, the models maybe to another drive.
  */
-async function runChecks({ platform, manifest, needs, fetchImpl = fetch }) {
+async function runChecks({ platform, manifest, needs, fetchImpl = fetch, altFetch = null }) {
   const req = manifest.requirements;
   const items = [];
   let blocking = null;
@@ -82,7 +102,7 @@ async function runChecks({ platform, manifest, needs, fetchImpl = fetch }) {
     fail('unsupported-platform', { platform });
   }
   const dirs = Object.keys(needs);
-  const [gpu, online, ...free] = await Promise.all([detectNvidiaGpu(), isOnline(fetchImpl), ...dirs.map(freeBytes)]);
+  const [gpu, online, ...free] = await Promise.all([detectNvidiaGpu(), isOnline(fetchImpl, altFetch), ...dirs.map(freeBytes)]);
   const verdict = evaluateGpu(gpu, req);
   items.push({ id: 'gpu', ok: verdict.code !== 'no-gpu' && verdict.code !== 'old-gpu', warn: !!verdict.smallVram,
     name: gpu ? gpu.name : '', vramMiB: gpu ? gpu.vramMiB : 0, minVramMiB: req.minVramMiB });
@@ -109,4 +129,4 @@ async function runChecks({ platform, manifest, needs, fetchImpl = fetch }) {
   return { items, blocking };
 }
 
-module.exports = { detectNvidiaGpu, evaluateGpu, freeBytes, isOnline, runChecks };
+module.exports = { detectNvidiaGpu, evaluateGpu, freeBytes, isOnline, runChecks, PROBE_HOSTS };
