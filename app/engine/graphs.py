@@ -13,7 +13,7 @@ import json
 import math
 from typing import Optional
 
-from .. import config
+from .. import config, memory
 
 FPS = 24
 STEPS = 8
@@ -53,7 +53,8 @@ def unet(name: str) -> dict:
 
 
 def text_encoder(name: str, kind: str) -> dict:
-    return {"class_type": "CLIPLoader", "inputs": {"clip_name": name, "type": kind, "device": "default"}}
+    """CLIPLoader with the memory profile's device (plan P2): "cpu" (the RAM) in the low and cpu profiles, else the GPU."""
+    return {"class_type": "CLIPLoader", "inputs": {"clip_name": name, "type": kind, "device": memory.text_encoder_device()}}
 
 
 def vae(name: str) -> dict:

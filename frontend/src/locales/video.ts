@@ -13,7 +13,7 @@ export default {
     },
     scenesN: '{n} сцена | {n} сцены | {n} сцен',
     stage: {
-      board: 'Раскадровка готова', model: 'Модель и энкодер', starting: 'запуск', loading: 'загрузка', inMemory: 'в памяти',
+      board: 'Раскадровка готова', model: 'Модель и энкодер', starting: 'запуск', loading: 'загрузка', inMemory: 'в памяти', pause: 'пауза · модели выгружены · {s} с',
       scenes: 'Сцены 1–{n}', joinMontage: 'Склейка по монтажу', join: 'Склейка и звук', montageChanged: 'монтаж изменён',
       music: 'Музыка: {name}', trackChanged: 'трек изменён', changed: 'изменено',
     },
@@ -38,7 +38,7 @@ export default {
     },
     scenesN: '{n} scene | {n} scenes',
     stage: {
-      board: 'Storyboard ready', model: 'Model and encoder', starting: 'starting', loading: 'loading', inMemory: 'in memory',
+      board: 'Storyboard ready', model: 'Model and encoder', starting: 'starting', loading: 'loading', inMemory: 'in memory', pause: 'pause · models unloaded · {s} s',
       scenes: 'Scenes 1–{n}', joinMontage: 'Joining by the montage', join: 'Joining and sound', montageChanged: 'montage changed',
       music: 'Music: {name}', trackChanged: 'track changed', changed: 'changed',
     },

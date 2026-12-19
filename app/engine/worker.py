@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
-from .. import config
+from .. import config, memory
 from . import winjob
 from .errors import EngineError, Interrupted
 from .. import i18n
@@ -91,6 +91,7 @@ class Worker:
         self.warm = False   # the H3 weights are in memory (a shot since the last start / free)
         self.model = "h3"   # phase 10: whose weights `warm` means (a videomodels card id)
         self.folders: Optional[dict] = None   # the weights folders it was started with
+        self.memory: Optional[tuple] = None   # memory.signature() it was started with (offload profile, reserve, budget)
 
     # ----- state -----
     @property
@@ -156,11 +157,16 @@ class Worker:
                 await self.stop()
             if issues := self.problems():
                 raise EngineError("; ".join(issues))
-            self.folders = model_folders()   # what it is told now; jobs.shoot restarts it when that changes
+            self.folders = model_folders()   # what it is told now; jobs.worker_for restarts it when that changes
             self.attention = config.COMFY_ATTENTION   # the same for the attention mode (the «Быстрое внимание» switch)
+            mem = memory.profile()   # the memory profile (plan P1): the mode's options, the caches it sizes in h3worker.py
+            self.memory = memory.signature(mem)
             settings = {"input": str(config.COMFY_INPUT), "output": str(config.COMFY_OUTPUT), "folders": self.folders,
                         "attention": config.COMFY_ATTENTION,
-                        "args": [*(["--use-ck-attention"] if config.COMFY_ATTENTION == "ck" else []), *config.COMFY_ARGS]}
+                        "memory": {"offload": mem["offload"], "reserve_gb": mem["reserve_vram_gb"], "ram_gb": mem["ram_gb"],
+                                   "vram_gb": mem["vram_gb"], "budget_gb": mem["vram_budget_gb"]},
+                        "args": [*(["--use-ck-attention"] if config.COMFY_ATTENTION == "ck" else []), *memory.worker_args(mem),
+                                 *config.COMFY_ARGS]}
             sfile = config.DATA_DIR / "h3worker.json"
             sfile.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
             log = open(config.WORKER_LOG, "w", encoding="utf-8", errors="replace")
@@ -188,7 +194,7 @@ class Worker:
         if p and p.poll() is None:
             try:
                 p.stdin.close()   # the worker leaves its loop on EOF
-                await asyncio.to_thread(p.wait, 10)
+                await asyncio.to_thread(p.wait, 5)   # an idle worker leaves at once; 5 s is enough (plan P3)
             except (OSError, subprocess.TimeoutExpired):
                 p.kill()
         winjob.close(self._job)

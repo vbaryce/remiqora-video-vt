@@ -40,7 +40,8 @@ class RemiqoraH3ConcatAV:
 # The text-encoder pass ahead of a run's scenes (graphs.text_part, jobs.encode_ahead): each scene's H3 conditioning,
 # by a key the studio makes of its inputs. Not ComfyUI's cache: under RAM pressure that drops whatever the graph being
 # run doesn't use (measured 2026-11-05: the next scene's model load evicted the other scenes' conditionings). Measured:
-# 0.4 MB a text-only scene, ~20 MB one with a start frame (the TE's image tokens); the oldest go beyond STORE_MAX, "free" empties it (h3worker.py).
+# 0.4 MB a text-only scene, ~20 MB one with a start frame (the TE's image tokens); the oldest go beyond STORE_MAX. The
+# worker's "free" keeps STORE (h3worker.py, plan P3): a pause or a model switch does not lose the pass ahead.
 STORE: "OrderedDict[str, list]" = OrderedDict()
 STORE_MAX = 32
 
@@ -55,7 +56,7 @@ class RemiqoraKeep:
     def IS_CHANGED(cls, **kwargs):
         return float("nan")   # always: STORE may have been emptied since ComfyUI cached this node
 
-    RETURN_TYPES = ()
+    RETURN_TYPES = ("CONDITIONING",)
     FUNCTION = "keep"
     OUTPUT_NODE = True
     CATEGORY = "conditioning/minimax"
@@ -67,6 +68,37 @@ class RemiqoraKeep:
             STORE.popitem(last=False)
         size = sum(c[0].numel() * c[0].element_size() for c in conditioning if isinstance(c[0], torch.Tensor))
         print(f"[remiqora] conditioning {key[:10]} kept ahead: {size / 2 ** 20:.1f} MB, {len(STORE)} kept", flush=True)
+        return (conditioning,)
+
+
+class RemiqoraUnload:
+    """An output node after the last RemiqoraKeep of the pass ahead (jobs.ahead_graph): unloads every model from the
+    video memory and the RAM - the text encoder of the pass ahead - and keeps STORE (the worker's own free keeps it
+    too since plan P3). The UNET of the scenes loads next with the card free for it (plan P2)."""
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"conditioning": ("CONDITIONING",)}}
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")   # always: what was loaded between two passes is not this graph's business
+
+    RETURN_TYPES = ()
+    FUNCTION = "unload"
+    OUTPUT_NODE = True
+    CATEGORY = "conditioning/minimax"
+
+    def unload(self, conditioning):
+        import gc
+        import comfy.model_management as mm
+        mm.unload_all_models()
+        gc.collect()
+        mm.soft_empty_cache()
+        try:
+            free = f", {mm.get_free_memory() / 2 ** 30:.1f} GB free"
+        except Exception:  # noqa: BLE001 - the log line only
+            free = ""
+        print(f"[remiqora] models unloaded after the pass ahead ({len(STORE)} conditionings kept){free}", flush=True)
         return {}
 
 
@@ -98,4 +130,5 @@ class RemiqoraH3Cond:
         return tuple(h3.MiniMaxH3ImageToVideo.execute(clip, vae, prompt, width, height, length, first_frame=first_frame).args)
 
 
-NODE_CLASS_MAPPINGS = {"RemiqoraH3ConcatAV": RemiqoraH3ConcatAV, "RemiqoraKeep": RemiqoraKeep, "RemiqoraH3Cond": RemiqoraH3Cond}
+NODE_CLASS_MAPPINGS = {"RemiqoraH3ConcatAV": RemiqoraH3ConcatAV, "RemiqoraKeep": RemiqoraKeep,
+                       "RemiqoraUnload": RemiqoraUnload, "RemiqoraH3Cond": RemiqoraH3Cond}

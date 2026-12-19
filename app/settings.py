@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config
-from . import i18n
+from . import i18n, memory
 
 FILE = config.DATA_DIR / "settings.json"
 NAMES = ("H3_UNET", "H3_TURBO_LORA", "H3_CLIP", "H3_VAE", "H3_AUDIO_VAE", "H3_REF_UNET", "H3_REF_LORA", "LLM_MODEL",
@@ -28,12 +28,14 @@ COMMANDS = ("FFMPEG", "FFPROBE")   # a path or a name on PATH
 CONTEXTS = (8192, 16384, 32768)
 # the models' parameters (the page's «Параметры»): key -> (type, min, max)
 NUMBERS: dict[str, tuple[type, float, float]] = {"KREA_STEPS": (int, 1, 30), "FLUX2_STEPS": (int, 1, 20),
-                                                 "FRAME_FACE_MIN": (float, 0.0, 1.0), "FRAME_TRIES": (int, 1, 6)}
+                                                 "FRAME_FACE_MIN": (float, 0.0, 1.0), "FRAME_TRIES": (int, 1, 6),
+                                                 "LLM_KEEP_ALIVE": (int, 0, 3600)}   # plan P2: how long the writer stays up
 # two switches (H3_TE_AHEAD on the H3 card's «Параметры», COMFY_ATTENTION on the «Настройки» page): key -> (off, on) as config holds them. H3_TE_AHEAD is a bool, COMFY_ATTENTION
 # "sdpa" | "ck" (the page shows it as a switch: on = "ck"); the saved value wins over .env, which wins over the default
 SWITCHES: dict[str, tuple[Any, Any]] = {"H3_TE_AHEAD": (False, True), "COMFY_ATTENTION": ("sdpa", "ck")}
-KEYS = (*NAMES, *FOLDERS, *PATHS, *COMMANDS, "LLM_CTX", *NUMBERS, *SWITCHES)
-ENGINE_KEYS = {"H3_MODEL_ROOTS", "LORA_DIRS", "KREA_LORA_DIRS", "LTX23_LORA_DIRS", "LTX25_LORA_DIRS", "WAN_LORA_DIRS", "FLUX2_LORA_DIRS", "H3_REF_DIR", "COMFY_DIR", "COMFY_PYTHON", "COMFY_ATTENTION"}   # the worker reads them at start
+PROFILE = ("OFFLOAD_MODE", "WRITER_DEVICE", "VRAM_BUDGET_GB", "TEXT_ENCODER_DEVICE")   # the memory profile of plan P1 / P2 (app/memory.py)
+KEYS = (*NAMES, *FOLDERS, *PATHS, *COMMANDS, "LLM_CTX", "GEN_PAUSE", *PROFILE, *NUMBERS, *SWITCHES)
+ENGINE_KEYS = {"H3_MODEL_ROOTS", "LORA_DIRS", "KREA_LORA_DIRS", "LTX23_LORA_DIRS", "LTX25_LORA_DIRS", "WAN_LORA_DIRS", "FLUX2_LORA_DIRS", "H3_REF_DIR", "COMFY_DIR", "COMFY_PYTHON", "COMFY_ATTENTION", "OFFLOAD_MODE", "VRAM_BUDGET_GB"}   # the worker reads them at start
 DEFAULTS = {k: getattr(config, k) for k in KEYS}   # .env or built-in, before settings.json
 
 
@@ -59,6 +61,31 @@ def _value(key: str, v: Any) -> Any:
         if int(v) not in CONTEXTS:
             raise ValueError(i18n.L("Контекст: ", "Context: ") + ", ".join(map(str, CONTEXTS)))
         return int(v)
+    if key == "GEN_PAUSE":
+        x = int(float(v))
+        if x not in config.GEN_PAUSE_CHOICES:
+            raise ValueError(i18n.L("Пауза: ", "Pause: ") + ", ".join(map(str, config.GEN_PAUSE_CHOICES)))
+        return x
+    if key == "OFFLOAD_MODE":
+        s = str(v or "").strip().lower()
+        if s not in memory.OFFLOAD_MODES:
+            raise ValueError(i18n.L("Профиль памяти: ", "Memory profile: ") + ", ".join(memory.OFFLOAD_MODES))
+        return s
+    if key == "WRITER_DEVICE":
+        s = str(v or "").strip().lower()
+        if not memory.writer_device_ok(s):
+            raise ValueError(i18n.L("Устройство сценариста: ", "Writer device: ") + "auto, gpu, cpu, split:N")
+        return s
+    if key == "TEXT_ENCODER_DEVICE":
+        s = str(v or "").strip().lower()
+        if not memory.text_encoder_ok(s):
+            raise ValueError(i18n.L("Устройство энкодера текста: ", "Text encoder device: ") + ", ".join(memory.TEXT_ENCODER_MODES))
+        return s
+    if key == "VRAM_BUDGET_GB":
+        x = round(float(v), 1)
+        if not 0 <= x <= 256:
+            raise ValueError(i18n.L("Бюджет видеопамяти: от 0 до 256 ГБ", "Video memory budget: 0 to 256 GB"))
+        return x
     if key in NUMBERS:
         kind, lo, hi = NUMBERS[key]
         x = kind(float(v))
@@ -107,7 +134,7 @@ def update(patch: dict) -> list[str]:
     for k, v in patch.items():
         if k not in KEYS:
             raise ValueError(i18n.L(f"Неизвестная настройка: {k}", f"Unknown setting: {k}"))
-        if (k in FOLDERS or k in PATHS or k in COMMANDS or k in NUMBERS or k in SWITCHES) and _empty(v):   # empty: back to .env or the default
+        if (k in FOLDERS or k in PATHS or k in COMMANDS or k in NUMBERS or k in SWITCHES or k in PROFILE) and _empty(v):   # empty: back to .env or the default
             reset.append(k)
         else:
             clean[k] = _value(k, v)

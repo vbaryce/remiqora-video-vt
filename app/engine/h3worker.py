@@ -34,6 +34,7 @@ def emit(event: str, **data) -> None:
 
 
 settings = json.loads(open(sys.argv[1], encoding="utf-8").read())
+_mem = settings.get("memory") or {}   # the memory profile (app/memory.py, plan P1): offload, reserve_gb, ram_gb, ...
 comfy_root = os.getcwd()
 # ComfyUI's modules first, and not our app/engine folder: its comfy.py and graphs.py would shadow ComfyUI's packages
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -44,10 +45,12 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("DO_NOT_TRACK", "1")
 if os.name == "nt":
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+# The memory profile's options (--disable-dynamic-vram; --lowvram / --novram and --reserve-vram in the low and cpu
+# profiles) are made by app/memory.py and arrive in settings["args"]: it passes only what the installed core knows.
+# 2026-10-26: the core's new dynamic VRAM (23.10) died with an access violation on the H3 text encoder (Qwen3VL 32B,
+# ~15 GB, partially_load on a 16 GB card); the estimate-based loading before it held the same models, so every profile
+# keeps --disable-dynamic-vram and the low profile adds --lowvram (the text encoders on the CPU).
 sys.argv = ["main.py", "--preview-method", "none", "--disable-all-custom-nodes", "--offline", "--disable-assets",
-            "--disable-dynamic-vram",   # 2026-10-26: the core's new dynamic VRAM (23.10) died with an access violation
-                                        # on the H3 text encoder (Qwen3VL 32B, ~15 GB, partially_load on a 16 GB card);
-                                        # the estimate-based loading before it held the same models
             "--input-directory", settings["input"], "--output-directory", settings["output"], *settings.get("args", [])]
 import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()   # before cuda_malloc: it imports comfy.cli_args, which parses (or not) only once
@@ -63,6 +66,11 @@ import execution  # noqa: E402
 import folder_paths  # noqa: E402
 import hook_breaker_ac10a0  # noqa: E402
 import nodes  # noqa: E402
+
+# the profile's RAM figures: the studio's own (sysinfo.ram) when it sent them, else the core's total_ram
+_RAM_GB = float(_mem.get("ram_gb") or 0) or (mm.total_ram / 1024.0)
+_OFFLOAD = str(_mem.get("offload") or "high")
+_COMMIT_RESERVE_GB = max(2.0, _RAM_GB * 0.08)   # kept free for everything else: 2.56 GB on 32 GB, 2 GB on smaller
 
 for kind, dirs in settings.get("folders", {}).items():
     for d in dirs:
@@ -135,7 +143,7 @@ if os.name == "nt":
                     ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
                     ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
                     ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-    _COMMIT_RESERVE = 2 * 1024 ** 3   # kept free for everything else
+    _COMMIT_RESERVE = int(_COMMIT_RESERVE_GB * 1024 ** 3)   # from the memory profile (2 GB before plan P1)
 
     def _commit_left() -> int:
         """The commit left, bytes (GlobalMemoryStatusEx's ullAvailPageFile: commit limit minus commit charge)."""
@@ -252,10 +260,18 @@ if os.name == "nt":
 
     comfy.utils.load_torch_file = _load_torch_file_guarded
 
-# the cache as the server sets it up (RAM pressure: the loaders' results - the models - stay between scenes)
-_ram = mm.total_ram / 1024.0
+# the cache as the server sets it up (RAM pressure: the loaders' results - the models - stay between scenes). Its
+# thresholds follow the memory profile (app/memory.py): the low and cpu profiles keep a small share of the RAM for the
+# cache (5 %, 4 GB at most), so a 21 GB model streaming through 32 GB of RAM is not evicted by cached results; the
+# high profile keeps the core's defaults (10 %, 10 GB at most).
+if _OFFLOAD in ("low", "cpu"):
+    _cache_ram, _cache_inactive = min(4.0, max(1.0, _RAM_GB * 0.05)), min(128.0, _RAM_GB * 0.5)
+else:
+    _cache_ram, _cache_inactive = min(10.0, max(2.0, _RAM_GB * 0.10)), min(128.0, _RAM_GB)
 EXECUTOR = execution.PromptExecutor(SERVER, cache_type=execution.CacheType.RAM_PRESSURE,
-                                    cache_args={"lru": 0, "ram": min(10.0, max(2.0, _ram * 0.10)), "ram_inactive": min(128.0, _ram)})
+                                    cache_args={"lru": 0, "ram": _cache_ram, "ram_inactive": _cache_inactive})
+print(f"[remiqora] memory profile {_OFFLOAD}: RAM {_RAM_GB:.1f} GB, cache {_cache_ram:.1f} / {_cache_inactive:.1f} GB, "
+      f"commit reserve {_COMMIT_RESERVE_GB:.2f} GB, args {' '.join(settings.get('args') or []) or 'default'}", flush=True)
 
 work: "queue.Queue[dict]" = queue.Queue()
 
@@ -313,7 +329,8 @@ def main_loop() -> None:
             elif cmd == "free":
                 mm.unload_all_models()
                 EXECUTOR.reset()
-                _h3nodes.STORE.clear()   # the conditionings encoded ahead (h3nodes.RemiqoraKeep)
+                # h3nodes.STORE is kept (plan P3): the conditionings encoded ahead are small (0.4-20 MB each) and the
+                # scenes after a pause or a model switch find them still there; RemiqoraH3Cond re-encodes without one
                 gc.collect()
                 mm.soft_empty_cache()
                 emit("freed")

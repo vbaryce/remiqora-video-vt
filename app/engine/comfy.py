@@ -27,6 +27,21 @@ class Engine:
     def __setattr__(self, name: str, value) -> None:
         setattr(self.current(), name, value)
 
+    async def run(self, graph: dict, on_node, on_progress, generation: bool = True) -> dict:
+        """A graph on the current worker. `generation` (the default): a run that makes a video, a picture, a facefix
+        piece - it passes the pause between generations (pauses.py): waits out the rest of it with the models
+        unloaded before itself, and starts the pause's clock after itself. False: the text-encoder pass ahead
+        (jobs.encode_ahead), which is no generation of its own."""
+        if generation:
+            from .. import jobs, pauses
+            await pauses.before_generation(jobs.current())
+        try:
+            return await self.current().run(graph, on_node, on_progress)
+        finally:
+            if generation:
+                from .. import pauses
+                pauses.ended()
+
 
 COMFY = Engine()
 

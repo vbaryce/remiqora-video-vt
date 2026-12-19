@@ -832,7 +832,7 @@ async def shoot_scene(job: jobs.Job, pid: str, shots_dir: Path, prompt: str, kin
                       on_start: Optional[Callable[[str], None]] = None, label: str = "", model: str = "h3",
                       track: Optional[Path] = None, track_start: float = 0.0, old_prompt: Optional[str] = None,
                       ref: Optional[dict] = None, end: Optional[Path] = None, ahead: bool = False,
-                      audio: Optional[Path] = None, audio_from: float = 0.0) -> Optional[dict]:
+                      audio: Optional[Path] = None, audio_from: float = 0.0, defer_silence: bool = False) -> Optional[dict]:
     """One shot with the cache: from shots_dir if its key is there, else through the engine (jobs.shoot) into
     shots_dir/<key>.mp4 + .png. `kind` "continue" takes `start` as it is (a last frame); a new scene's start photo is
     cropped to the frame - on its face when it has one (start_crop: ID-LoRA takes the face from that frame).
@@ -849,7 +849,9 @@ async def shoot_scene(job: jobs.Job, pid: str, shots_dir: Path, prompt: str, kin
     (+ `audio_from`, seconds): H3 only - the scene is drawn under that sound (a spoken line, graphs.scene); another model
     shoots without it and its key doesn't have it.
     `ahead` (encode_ahead): nothing is shot - an H3 shot still to make gets its inputs ready in COMFY_INPUT as for its
-    shot and -> {"graph", "files"} (its graph, the files put there), else None."""
+    shot and -> {"graph", "files"} (its graph, the files put there), else None.
+    `defer_silence` (render.run, plan P3): a shot of a model without sound (WAN) does not get its silent track here;
+    the caller starts add_silence in a thread after the next generation was launched (render.emit_silence)."""
     label = label or i18n.L("Сцена", "Scene")
     card = videomodels.card(model)
     refs = refs if card.refs else []
@@ -921,7 +923,7 @@ async def shoot_scene(job: jobs.Job, pid: str, shots_dir: Path, prompt: str, kin
                                  f"{label}: no last frame, the chain cannot go on"))
     shutil.move(out_mp4, mp4)
     shutil.move(out_png, png)
-    if not card.sound:
+    if not card.sound and not defer_silence:
         await asyncio.to_thread(add_silence, mp4)
     for f in (first, last, aname):
         if f:
@@ -961,6 +963,10 @@ async def finish(job: jobs.Job, folder: Path, ed: dict, stem: str, w: int, h: in
     kept = track   # the track as the project keeps it: its signature is what preview() compares
     if synced and track:
         track = {**track, "scene_volume": 0.0}
+    # the montage, the music, RTX Video and RIFE need no model: unload them first (plan P3) - on an 8 GB card a 6-7 GB
+    # model would otherwise share the card with the upscale; free() and the worker's restart when it still holds the RAM
+    from . import pauses
+    await pauses._unload()
     prog["stage"] = "assembling"
     job.phase = "assembling"
     video = folder / f"{stem}.mp4"
@@ -1060,17 +1066,192 @@ async def run(job: jobs.Job, pid: str) -> dict:
                     model=cj.id, track=tpj, track_start=tstarts[j] if tpj else 0.0, old_prompt=None if vrj else sj["prompt"],
                     ref=vrj, end=end_frame(proj, sj))
 
+    # ---- checks and silent tracks in the background (plan P3) ----
+    # A new shot's checks (lips_of, check_clip, voice.measured) run in worker threads while the NEXT scene is generated.
+    # The shot's silent track (add_silence, WAN) is started after that next scene was launched; the checks wait for it.
+    # A scene whose checks ask for a retake is shot again once the next scene's shot is in (the retake is a generation
+    # on the same worker). A continuation that starts from the pending scene's last frame waits for that scene's
+    # checks and retakes: a retake makes another last frame and another key, and the continuation must start from the
+    # shot that goes into the video.
+    silences: dict[str, asyncio.Task] = {}   # shot mp4 -> its add_silence task (models without sound)
+    bg_tasks: list[asyncio.Task] = []
+
+    def emit_silence(shot: Optional[dict]) -> Optional[asyncio.Task]:
+        """The silent track of a shot of a model without sound (add_silence), once, in a thread; None: it has a sound."""
+        if not shot or shot.get("cached") or videomodels.card(shot.get("model", "h3")).sound:
+            return None
+        key = str(shot["mp4"])
+        if key not in silences:
+            t = asyncio.create_task(asyncio.to_thread(add_silence, shot["mp4"]))
+            silences[key] = t
+            bg_tasks.append(t)
+        return silences[key]
+
+    async def after(t: Optional[asyncio.Task], fn, *args):
+        """fn(*args) in a thread once `t` (the shot's silent track, if any) is done."""
+        if t is not None:
+            await t
+        return await asyncio.to_thread(fn, *args)
+
+    def check_raw(mp4: Path, face, hero, framing, people) -> list:
+        """check_clip + calm in a thread; the lips / `cut` filter is applied afterwards (it needs the lips result)."""
+        found = checks.check_clip(mp4, face, hero, framing, people)
+        return checks.calm(found, framing, stylized)
+
+    def begin(ctx: dict) -> None:
+        """Launch a shot's checks and silent track now, in threads. In the loop this runs right after the next scene's
+        generation was started, so they run while that scene generates; settle() starts them when there is no next
+        scene (the last one, a stop)."""
+        if ctx["started"]:
+            return
+        ctx["started"] = True
+        shot = ctx["shot"]
+        t = emit_silence(shot)   # the silent track first: this shot's checks wait for it
+        if ctx["lip"]:
+            ctx["lips_task"] = asyncio.create_task(after(t, lips_of, plan, ctx["s"], shot["mp4"], ctx["length"]))
+            bg_tasks.append(ctx["lips_task"])
+        if not shot["cached"]:
+            ctx["raw_task"] = asyncio.create_task(
+                after(t, check_raw, shot["mp4"], ctx["face"], ctx["hero"], ctx["s"].get("framing"), ctx["people"]))
+            bg_tasks.append(ctx["raw_task"])
+        if ctx["vref"]:
+            from . import voice
+            ctx["voice_task"] = asyncio.create_task(
+                after(t, voice.measured, shot["mp4"], ctx["vref"]["voice"], ctx["vref"]["from"], ctx["vref"]["secs"]))
+            bg_tasks.append(ctx["voice_task"])
+
+    async def settle(ctx: dict) -> None:
+        """A shot scene's background checks: the retakes they ask for, then the take into shots / pngs / the screen."""
+        begin(ctx)
+        i, s, row = ctx["i"], ctx["s"], ctx["row"]
+        shot, seed, length, c = ctx["shot"], ctx["seed"], ctx["length"], ctx["c"]
+        vref, retake = ctx["vref"], ctx["retake"]
+        face, hero, people, cut_ok = ctx["face"], ctx["hero"], ctx["people"], ctx["cut_ok"]
+        lips = await ctx["lips_task"] if ctx["lips_task"] is not None else None
+        raw = await ctx["raw_task"] if ctx["raw_task"] is not None else None
+        singing = lips is not None and not checks.mute(lips)   # a singer standing still isn't a stall
+
+        async def problems(mp4: Path) -> list:
+            t = silences.get(str(mp4))   # a retaken take's own silent track (WAN), if it has one
+            if t is not None:
+                await t
+            found = await asyncio.to_thread(checks.check_clip, mp4, face, hero, s.get("framing"), people)
+            found = checks.calm(found, s.get("framing"), stylized)   # `still` by the scene's framing and the style
+            return [p for p in found if not (singing and p.code == "frozen") and not (cut_ok and p.code == "cut")]
+
+        found = ([p for p in raw if not (singing and p.code == "frozen") and not (cut_ok and p.code == "cut")]
+                 if raw is not None and not shot["cached"] else None)
+        retaken = False
+        if lips is not None and not shot["cached"] and checks.mute(lips):
+            # «не поёт»: one more take with another seed (remiqora-video's rule), the livelier lips go into the video
+            row.update(status="running", note=i18n.L("губы не двигаются — переснимаю", "the lips don't move, shooting again"))
+            seed2, retaken = seed + 7919, True
+            again = await retake(seed2)
+            lips2 = await after(silences.get(str(again["mp4"])), lips_of, plan, s, again["mp4"], length)
+            retakes[s["id"] if s.get("id") else i] = seed2 if (lips2 or 0) > lips else seed
+            if (lips2 or 0) > lips:
+                shot, seed, lips = {**again, "seconds": shot["seconds"] + again["seconds"]}, seed2, lips2
+            row.update(key=shot["key"], note=None)
+        # phase 10, stage A: the clip's checks (black, frozen, a cut inside, smeared, the face) on a new shot; a severe
+        # problem - one more take with another seed, the one with fewer problems goes into the video (a cached shot:
+        # what was found when it was shot). The face is checked against the hero's own portrait when one hero with a
+        # photo is in it (`hero`, severe), else against the start frame as before; `still` - an almost still shot with
+        # people.
+        # a face unlike the hero's in a shot that starts from a drawn frame unlike her (frame.ok false; the frame is
+        # FACE_AT's first frame too): another seed starts from the same face - no retake for that alone, the board says
+        # «кадр не похож на героя», and «Перерисовать кадр» is the way
+        hopeless = bool(found) and unlike_frame(s) is not None and all(p.code == "hero" for p in found if p.severe)
+        if found and checks.severe(found) and not retaken and not hopeless:
+            row.update(status="running", note=", ".join(dict.fromkeys(checks.name(p.code) for p in found if p.severe))
+                       + i18n.L(" — переснимаю", ", shooting again"))
+            seed2, retaken = seed + 7919, True
+            again = await retake(seed2)
+            found2 = await problems(again["mp4"])
+            better = checks.better(found2, found)   # the face closer to the hero's when both miss it
+            retakes[s["id"] if s.get("id") else i] = seed2 if better else seed
+            if better:
+                shot, seed, found = {**again, "seconds": shot["seconds"] + again["seconds"]}, seed2, found2
+            row.update(key=shot["key"], note=None)
+        if found and not retaken and any(p.code == "still" for p in found) and still_retake(plan, s):
+            # formula 3, a clip's singer almost still: one more take with another seed, the livelier one goes into the
+            # video. Handheld (the same seed) only for a scene with no camera of its own - a camera the writer or the
+            # user picked (static, a push-in) stays, and a drawn or animated picture never goes handheld: it jumped
+            # and pulled away from the drawing there (anime, 3D)
+            hand = not s.get("camera") and s.get("framing") in ("close", "medium") and not stylized
+            row.update(status="running", note=i18n.L("почти не движется — переснимаю", "almost still, shooting again")
+                       + (i18n.L(" с камерой с рук", " handheld") if hand else ""))
+            if hand:
+                s2 = {**s, "camera": "handheld"}
+                plan2 = {**plan, "scenes": [s2 if x is s else x for x in plan["scenes"]]}
+                s2["prompt"] = prompts.compose(plan2, s2)
+                again = await retake(seed, text=model_prompts.for_id(plan2, s2) if vref else model_prompts.for_model(c.id, plan2, s2),
+                                     old=None)
+            else:
+                again = await retake(seed + 7919)
+            found2 = await problems(again["mp4"])
+            if checks.better(found2, found):
+                if hand:
+                    cams[s["id"] if s.get("id") else i] = "handheld"
+                else:
+                    retakes[s["id"] if s.get("id") else i] = seed + 7919
+                    seed += 7919
+                shot, found = {**again, "seconds": shot["seconds"] + again["seconds"]}, found2
+                if s.get("shot") == "sing" and plan.get("clip"):
+                    lips = await after(silences.get(str(shot["mp4"])), lips_of, plan, s, shot["mp4"], length)
+            elif not hand:
+                retakes[s["id"] if s.get("id") else i] = seed
+            row.update(key=shot["key"], note=None)
+        seen = checks.calm(checks.public(found) if found is not None else checks.saved(shot["mp4"]), s.get("framing"), stylized)
+        if seen and cut_ok:
+            seen = [p for p in seen if p.get("code") != "cut"]
+        if seen:
+            row["checks"] = seen
+        if lips is not None:
+            row.update(lips=round(lips, 4), mute=checks.mute(lips))
+        if shot["cached"]:
+            row.update(status="cached", key=shot["key"], seconds=0)
+        else:
+            row.update(status="done", seconds=shot["seconds"])
+            for j in order:   # now with this shot in it (a cold one doesn't count)
+                if prog["scenes"][j]["status"] == "queued" and specs[j][0].id == c.id:
+                    prog["scenes"][j]["estimate"] = round(est(j))
+        key = shot["key"]
+        heard = None
+        if vref:   # how alike the scene's voice is to the sample (voice.py; measured once, kept next to the shot)
+            from . import voice
+            if ctx["voice_task"] is not None and shot is ctx["shot"]:
+                heard = await ctx["voice_task"]
+            else:
+                heard = await asyncio.to_thread(voice.measured, shot["mp4"], vref["voice"], vref["from"], vref["secs"])
+        shots[i] = {"index": i, "id": sid(s), "kind": s["kind"], "key": key, "seed": seed, "file": f"scenes/{key}.mp4",
+                    "png": f"scenes/{key}.png", "cached": shot["cached"], "seconds": shot["seconds"], "model": shot["model"],
+                    **({"lips": round(lips, 4), "mute": checks.mute(lips)} if lips is not None else {}),
+                    **({"voice": heard} if heard else {}), **({"checks": seen} if seen else {})}
+        pngs[sid(s)] = shot["png"]
+
+    pending: Optional[dict] = None   # the last shot scene whose checks / retakes are not settled yet
     try:
         for i in order:
             s = plan["scenes"][i]
             c, sw, sh, length = specs[i]
             row = prog["scenes"][i]
             if job.stop_after:
+                if pending is not None:   # the scene just shot still gets its checks and its retakes, as before
+                    await settle(pending)
+                    pending = None
                 row["status"] = "skipped"
                 continue
+            if pending is not None and prompts.from_of(plan, s) is pending["s"]:
+                # this continuation starts from the pending scene's last frame: its checks and retakes first (a retake
+                # gives another last frame)
+                await settle(pending)
+                pending = None
             if i not in ahead and videomodels.shooter(c).id == "h3":
                 # the first H3 scene to shoot (another model's scenes before it would have freed the cache): the prompts of
                 # it and of the H3 scenes after it that can start now, in one pass of the text encoder
+                if pending is not None:   # the pass ahead reads the start frames: settle the scene before it first
+                    await settle(pending)
+                    pending = None
                 rest = [j for j in order[order.index(i):] if j not in ahead and videomodels.shooter(specs[j][0]).id == "h3"]
                 calls = [a for a in map(shot_args, rest) if a]
                 ahead.update(rest)
@@ -1091,118 +1272,52 @@ async def run(job: jobs.Job, pid: str) -> dict:
             vref = voice_ref(proj, plan, s, c, tpath)   # a hero's voice by sample (ID-LoRA): its own prompt and key
             end = end_frame(proj, s)                    # the picture it comes to (LTX)
             text = model_prompts.for_id(plan, s) if vref else model_prompts.for_model(c.id, plan, s)
-            shot = await shoot_scene(job, pid, shots_dir, text, s["kind"], seed, sw, sh, length, loras, start, ref,
-                                     quality, started, i18n.L(f"Сцена {i + 1}", f"Scene {i + 1}"), c.id, tpath, tstarts[i] if tpath else 0.0,
-                                     old_prompt=None if vref else s["prompt"], ref=vref, end=end)
+            # the shot is its own task: the previous scene's checks and silent track are started right after this
+            # generation was launched, and run while it generates (plan P3)
+            gen = asyncio.create_task(shoot_scene(job, pid, shots_dir, text, s["kind"], seed, sw, sh, length, loras, start, ref,
+                                                  quality, started, i18n.L(f"Сцена {i + 1}", f"Scene {i + 1}"), c.id, tpath,
+                                                  tstarts[i] if tpath else 0.0, old_prompt=None if vref else s["prompt"], ref=vref,
+                                                  end=end, defer_silence=True))
+            if pending is not None:
+                await asyncio.sleep(0)   # the next scene is launched first; then the checks and add_silence start
+                begin(pending)
+            shot = await gen
+
             async def retake(seed2: int, text=text, s=s, i=i, c=c, sw=sw, sh=sh, length=length, loras=loras, start=start,
                              ref=ref, tpath=tpath, vref=vref, started=started, end=end, old: Optional[str] = "") -> dict:
                 # `old`: the prompt a shot made before may have been shot with ("" - the scene's; None - none: a take with
                 # another prompt must not find the first take under the scene's own)
-                return await shoot_scene(job, pid, shots_dir, text, s["kind"], seed2, sw, sh, length, loras, start, ref,
-                                         quality, started, i18n.L(f"Сцена {i + 1}", f"Scene {i + 1}"), c.id, tpath, tstarts[i] if tpath else 0.0,
-                                         old_prompt=None if vref or old is None else s["prompt"], ref=vref, end=end)
+                again = await shoot_scene(job, pid, shots_dir, text, s["kind"], seed2, sw, sh, length, loras, start, ref,
+                                          quality, started, i18n.L(f"Сцена {i + 1}", f"Scene {i + 1}"), c.id, tpath,
+                                          tstarts[i] if tpath else 0.0, old_prompt=None if vref or old is None else s["prompt"],
+                                          ref=vref, end=end, defer_silence=True)
+                emit_silence(again)   # a retaken take of a model without sound gets its silent track too
+                return again
 
-            # a new singing shot of a clip: do the lips move where the song's voice is (a cached one was measured when shot)
-            lips = await asyncio.to_thread(lips_of, plan, s, shot["mp4"], length) if s.get("shot") == "sing" and plan.get("clip") and not shot["cached"] else None
-            retaken = False
-            if lips is not None and not shot["cached"] and checks.mute(lips):
-                # «не поёт»: one more take with another seed (remiqora-video's rule), the livelier lips go into the video
-                row.update(status="running", note=i18n.L("губы не двигаются — переснимаю", "the lips don't move, shooting again"))
-                seed2, retaken = seed + 7919, True
-                again = await retake(seed2)
-                lips2 = await asyncio.to_thread(lips_of, plan, s, again["mp4"], length)
-                retakes[s["id"] if s.get("id") else i] = seed2 if (lips2 or 0) > lips else seed
-                if (lips2 or 0) > lips:
-                    shot, seed, lips = {**again, "seconds": shot["seconds"] + again["seconds"]}, seed2, lips2
-                row.update(key=shot["key"], note=None)
-            # phase 10, stage A: the clip's checks (black, frozen, a cut inside, smeared, the face) on a new shot; a severe
-            # problem - one more take with another seed, the one with fewer problems goes into the video (a cached shot:
-            # what was found when it was shot)
-            # the face against the hero's own portrait when one hero with a photo is in it (`hero`, severe), else against
-            # the start frame as before; `still` - an almost still shot with people
-            face = face_ref(plan, s, start, ref)
-            hero = hero_photo(proj, plan, s)
-            people = plan["mode"] != "none" and not prompts.nobody(plan, s)
-            singing = lips is not None and not checks.mute(lips)   # a singer standing still isn't a stall
-
-            cut_ok = bool(prompts.shots_timeline(plan, s))   # «Склейки внутри сцены»: a cut inside is asked for, not a fault
-
-            async def problems(mp4: Path, s=s, face=face, hero=hero, people=people, singing=singing, cut_ok=cut_ok) -> list:
-                found = await asyncio.to_thread(checks.check_clip, mp4, face, hero, s.get("framing"), people)
-                found = checks.calm(found, s.get("framing"), stylized)   # `still` by the scene's framing and the style
-                return [p for p in found if not (singing and p.code == "frozen") and not (cut_ok and p.code == "cut")]
-            found = await problems(shot["mp4"]) if not shot["cached"] else None
-            # a face unlike the hero's in a shot that starts from a drawn frame unlike her (frame.ok false; the frame is
-            # FACE_AT's first frame too): another seed starts from the same face - no retake for that alone, the board says
-            # «кадр не похож на героя», and «Перерисовать кадр» is the way
-            hopeless = bool(found) and unlike_frame(s) is not None and all(p.code == "hero" for p in found if p.severe)
-            if found and checks.severe(found) and not retaken and not hopeless:
-                row.update(status="running", note=", ".join(dict.fromkeys(checks.name(p.code) for p in found if p.severe))
-                           + i18n.L(" — переснимаю", ", shooting again"))
-                seed2, retaken = seed + 7919, True
-                again = await retake(seed2)
-                found2 = await problems(again["mp4"])
-                better = checks.better(found2, found)   # the face closer to the hero's when both miss it
-                retakes[s["id"] if s.get("id") else i] = seed2 if better else seed
-                if better:
-                    shot, seed, found = {**again, "seconds": shot["seconds"] + again["seconds"]}, seed2, found2
-                row.update(key=shot["key"], note=None)
-            if found and not retaken and any(p.code == "still" for p in found) and still_retake(plan, s):
-                # formula 3, a clip's singer almost still: one more take with another seed, the livelier one goes into the
-                # video. Handheld (the same seed) only for a scene with no camera of its own - a camera the writer or the
-                # user picked (static, a push-in) stays, and a drawn or animated picture never goes handheld: it jumped
-                # and pulled away from the drawing there (anime, 3D)
-                hand = not s.get("camera") and s.get("framing") in ("close", "medium") and not stylized
-                row.update(status="running", note=i18n.L("почти не движется — переснимаю", "almost still, shooting again")
-                           + (i18n.L(" с камерой с рук", " handheld") if hand else ""))
-                if hand:
-                    s2 = {**s, "camera": "handheld"}
-                    plan2 = {**plan, "scenes": [s2 if x is s else x for x in plan["scenes"]]}
-                    s2["prompt"] = prompts.compose(plan2, s2)
-                    again = await retake(seed, text=model_prompts.for_id(plan2, s2) if vref else model_prompts.for_model(c.id, plan2, s2),
-                                         old=None)
-                else:
-                    again = await retake(seed + 7919)
-                found2 = await problems(again["mp4"])
-                if checks.better(found2, found):
-                    if hand:
-                        cams[s["id"] if s.get("id") else i] = "handheld"
-                    else:
-                        retakes[s["id"] if s.get("id") else i] = seed + 7919
-                        seed += 7919
-                    shot, found = {**again, "seconds": shot["seconds"] + again["seconds"]}, found2
-                    if s.get("shot") == "sing" and plan.get("clip"):
-                        lips = await asyncio.to_thread(lips_of, plan, s, shot["mp4"], length)
-                elif not hand:
-                    retakes[s["id"] if s.get("id") else i] = seed
-                row.update(key=shot["key"], note=None)
-            seen = checks.calm(checks.public(found) if found is not None else checks.saved(shot["mp4"]), s.get("framing"), stylized)
-            if seen and cut_ok:
-                seen = [p for p in seen if p.get("code") != "cut"]
-            if seen:
-                row["checks"] = seen
-            if lips is not None:
-                row.update(lips=round(lips, 4), mute=checks.mute(lips))
-            if shot["cached"]:
-                row.update(status="cached", key=shot["key"], seconds=0)
-            else:
-                row.update(status="done", seconds=shot["seconds"])
-                for j in order:   # now with this shot in it (a cold one doesn't count)
-                    if prog["scenes"][j]["status"] == "queued" and specs[j][0].id == c.id:
-                        prog["scenes"][j]["estimate"] = round(est(j))
-            key = shot["key"]
-            heard = None
-            if vref:   # how alike the scene's voice is to the sample (voice.py; measured once, kept next to the shot)
-                from . import voice
-                heard = await asyncio.to_thread(voice.measured, shot["mp4"], vref["voice"], vref["from"], vref["secs"])
-            shots[i] = {"index": i, "id": sid(s), "kind": s["kind"], "key": key, "seed": seed, "file": f"scenes/{key}.mp4",
-                        "png": f"scenes/{key}.png", "cached": shot["cached"], "seconds": shot["seconds"], "model": shot["model"],
-                        **({"lips": round(lips, 4), "mute": checks.mute(lips)} if lips is not None else {}),
-                        **({"voice": heard} if heard else {}), **({"checks": seen} if seen else {})}
-            pngs[sid(s)] = shot["png"]
+            ctx = {"i": i, "s": s, "row": row, "shot": shot, "seed": seed, "c": c, "length": length, "vref": vref,
+                   "retake": retake, "face": face_ref(plan, s, start, ref), "hero": hero_photo(proj, plan, s),
+                   "people": plan["mode"] != "none" and not prompts.nobody(plan, s),
+                   "cut_ok": bool(prompts.shots_timeline(plan, s)),
+                   "lip": bool(s.get("shot") == "sing" and plan.get("clip") and not shot["cached"]),
+                   "started": False, "lips_task": None, "raw_task": None, "voice_task": None}
+            if pending is not None:
+                await settle(pending)   # the previous scene's checks ran during this shot: apply its retakes now
+                if not shot["cached"]:
+                    prog["current"] = i
+            pending = ctx
+        if pending is not None:
+            await settle(pending)
+            pending = None
     finally:   # a stop, an error or a cancel: the start frames of scenes encoded ahead and not shot after all go
         for f in ahead_files:
             f.unlink(missing_ok=True)
+        for t in bg_tasks:   # nothing keeps running in the background
+            if not t.done():
+                t.cancel()
+        try:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            pass
     # «Починить лица» (facefix.py) on the shot scenes that ask for it, every model loaded once for all of them; a
     # fixed shot lives next to the shot as scenes/<key>.ff<sig>.mp4 and goes into the video in the shot's place
     todo: list[tuple[int, dict]] = []

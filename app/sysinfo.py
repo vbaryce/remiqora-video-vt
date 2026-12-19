@@ -33,15 +33,31 @@ def ram() -> Optional[dict]:
     return {"used": round((st.ullTotalPhys - st.ullAvailPhys) / GB, 1), "total": round(st.ullTotalPhys / GB, 1)}
 
 
+def commit() -> Optional[dict]:
+    """Windows' commit limit (RAM + page file) and what is left of it, in GB: {"limit", "avail", "used", "pagefile"}.
+    The worker's first open of a .safetensors file asks for twice its size of commit (h3worker.py): a 21 GB model on
+    32 GB of RAM needs a page file of some 24-32 GB (plan P1). None where Windows can't tell (another OS)."""
+    if sys.platform != "win32":
+        return None
+    st = _MemStatus()
+    st.dwLength = ctypes.sizeof(st)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        return None
+    return {"limit": round(st.ullTotalPageFile / GB, 1), "avail": round(st.ullAvailPageFile / GB, 1),
+            "used": round((st.ullTotalPageFile - st.ullAvailPageFile) / GB, 1),
+            "pagefile": round(max(0, st.ullTotalPageFile - st.ullTotalPhys) / GB, 1)}
+
+
 _vram_cache: tuple[float, Optional[dict]] = (0.0, None)
 
 
-def vram() -> Optional[dict]:
+def vram(force: bool = False) -> Optional[dict]:
     """The first card, from nvidia-smi (cached for a second: it is a process start): GB used / total, the name, the
-    load in percent and the temperature (None where the driver can't tell)."""
+    load in percent and the temperature (None where the driver can't tell). `force`: a fresh reading (jobs._guard_load
+    after freeing the writer or the worker)."""
     global _vram_cache
     now = time.monotonic()
-    if now - _vram_cache[0] < 1.0:
+    if not force and now - _vram_cache[0] < 1.0:
         return _vram_cache[1]
     out = None
     try:

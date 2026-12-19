@@ -15,7 +15,7 @@ loaders, the LoRA chain and that end are graphs.py's; the LTX graphs share their
 """
 from __future__ import annotations
 
-from .. import config
+from .. import config, memory
 from . import graphs
 from .graphs import FPS, lora_chain, tail, text_encoder, unet, vae
 
@@ -57,7 +57,7 @@ def _ltx23_loaders(te: str) -> dict:
     LoRA at LTX23_LORA_STRENGTH on the model (node lora_distilled)."""
     ck = config.LTX23_CKPT
     return {"ckpt": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ck}},
-            te: {"class_type": "LTXAVTextEncoderLoader", "inputs": {"text_encoder": config.LTX23_CLIP, "ckpt_name": ck, "device": "default"}},
+            te: {"class_type": "LTXAVTextEncoderLoader", "inputs": {"text_encoder": config.LTX23_CLIP, "ckpt_name": ck, "device": memory.text_encoder_device()}},
             "avae": {"class_type": "LTXVAudioVAELoader", "inputs": {"ckpt_name": ck}},
             "lora_distilled": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["ckpt", 0], "lora_name": config.LTX23_LORA,
                                                                               "strength_model": LTX23_LORA_STRENGTH}}}

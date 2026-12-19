@@ -105,6 +105,11 @@ def busy() -> bool:
     return _current["id"] is not None
 
 
+def current() -> Optional[Job]:
+    """The job running now (the queue runs one at a time), None outside a job (pauses.py)."""
+    return JOBS.get(_current["id"]) if _current["id"] else None
+
+
 async def comfy_loras(job: Job, items: list[dict]) -> list[tuple[str, float]]:
     """(name as ComfyUI lists it, strength). A LoRA folder ComfyUI doesn't know yet (LORA_DIRS changed, a new
     sub-folder) costs one restart of ComfyUI: it reads our paths yaml only at start."""
@@ -144,6 +149,89 @@ async def _ref_models(job: Job) -> None:
     raise EngineError(i18n.L(f"Видео-воркер не видит {config.H3_REF_UNET} или {config.H3_REF_LORA} в {config.H3_REF_DIR}", f"The video worker can't see {config.H3_REF_UNET} or {config.H3_REF_LORA} in {config.H3_REF_DIR}"))
 
 
+async def worker_for(job: Job, model: str) -> None:
+    """The worker up with `model` as the model in memory (COMFY.model: a videomodels card id, "krea2", "flux2"): the
+    writer's server down, the worker told of every weights folder and of the current attention switch and memory profile
+    (a change of one restarts it), another model in memory freed first (two 20 GB models never share it). jobs.engine
+    (a card's weights checked, Ref2VA) and picture.ready / picture.edit come here: one set of worker rules."""
+    from . import memory, sysinfo
+    # the writer's server down - unless it is the CPU writer, nothing is in the GPU worker and the RAM has room for
+    # both (plan P2, memory.writer_parallel); a GPU generation stops it as before
+    warm = bool(getattr(COMFY, "warm", False))
+    unet = _need_gb(getattr(COMFY, "model", "h3")) if warm else 0.0
+    if not (warm and memory.writer_parallel(memory.profile(), sysinfo.ram(), unet, encode=encoding_ahead())):
+        await llm.SERVER.stop()   # normally already down: a writer job stops it after itself (or LLM_KEEP_ALIVE)
+    await COMFY.ensure()
+    from .engine.worker import model_folders
+    if (getattr(COMFY, "folders", None) is not None and COMFY.folders != model_folders()) or \
+            getattr(COMFY, "attention", config.COMFY_ATTENTION) != config.COMFY_ATTENTION or \
+            getattr(COMFY, "memory", None) != memory.signature():
+        job.phase = "starting"   # a weights folder appeared, the attention switch or the memory profile changed: a new process
+        await COMFY.stop()
+        await COMFY.ensure()
+    if getattr(COMFY, "model", "h3") != model:
+        if COMFY.warm:
+            job.phase = "loading"
+            await COMFY.free()   # another model is in memory: out with it first
+            if _worker_bloated():
+                job.phase = "starting"   # what free() left still fills the RAM: a fresh process instead
+                await COMFY.stop()
+                await COMFY.ensure()
+        COMFY.model = model
+    if config.ENGINE == "local" and not getattr(COMFY, "warm", False):
+        await _guard_load(job, model)   # the weights are about to load: room on the card and in the commit (plan P2)
+
+
+def _model_name(model: str) -> str:
+    from . import videomodels
+    return {"krea2": "Krea 2", "flux2": "FLUX.2 Klein"}.get(model) or videomodels.card(model).name
+
+
+def _need_gb(model: str) -> float:
+    """The largest weight file the model loads, in GB (0: the files are not found here: weights_missing / problem()
+    says that). The commit a load asks for is twice this (h3worker.py: the first get_tensor of a .safetensors)."""
+    from . import models_page
+    keys = {"krea2": ("KREA_UNET", "KREA_CLIP", "KREA_VAE"), "flux2": ("FLUX2_UNET", "FLUX2_CLIP", "FLUX2_VAE")}.get(model)
+    if keys is None:
+        from . import videomodels
+        keys = videomodels.card(model).keys
+    sizes = [p.stat().st_size for k in keys if (p := models_page.find_file(k)) is not None]
+    return round(max(sizes) / 1024 ** 3, 2) if sizes else 0.0
+
+
+async def _guard_load(job: Job, model: str) -> None:
+    """Before the local worker loads weights (it is not warm for this model: a fresh process, a model switch after
+    free(), the text-encoder pass ahead): is there room? memory.load_check: free video memory against the profile
+    (8 GB card: low: reserve + 0.5 GB; high: min(need, half the budget); cpu: the reserve) and Windows' commit against
+    2 x the largest weight file + the worker's reserve. Still short after freeing what the worker held: a clear
+    message, not an out-of-memory crash. Not checked where sysinfo can't tell (another OS)."""
+    from . import memory, sysinfo
+    need = _need_gb(model)
+    if need <= 0:
+        return
+    prof = memory.profile()
+    check = memory.load_check(need, prof, sysinfo.vram(force=True), sysinfo.commit())
+    if not check["ok"] and getattr(COMFY, "warm", False):
+        job.phase = "loading"
+        await COMFY.free()   # something still held: out with it and look again
+        check = memory.load_check(need, prof, sysinfo.vram(force=True), sysinfo.commit())
+    if check["ok"]:
+        return
+    what = _model_name(model)
+    msg = []
+    if "vram" in check["problems"]:
+        msg.append(i18n.L(
+            f"Не хватает свободной видеопамяти для {what}: нужно {check['vram_need_gb']:g} ГБ, свободно {check['vram_free_gb']:g} ГБ. Закройте другие программы (браузер, игры) и повторите.",
+            f"Not enough free video memory for {what}: {check['vram_need_gb']:g} GB needed, {check['vram_free_gb']:g} GB free. Close other programs (a browser, games) and try again."))
+    if "commit" in check["problems"]:
+        msg.append(i18n.L(
+            f"Не хватает памяти (ОЗУ + файл подкачки) для {what}: нужно {check['commit_need_gb']:g} ГБ, свободно {check['commit_free_gb']:g} ГБ. Закройте другие программы или увеличьте файл подкачки Windows.",
+            f"Not enough memory (RAM + page file) for {what}: {check['commit_need_gb']:g} GB needed, {check['commit_free_gb']:g} GB free. Close other programs or make the Windows page file larger."))
+    from .engine.worker import low_ram
+    hint = low_ram().strip()
+    raise EngineError("\n".join(msg) + ("\n" + hint if hint else ""))
+
+
 async def engine(job: Job, model: str, loras: list[dict], ref: bool = False) -> list[tuple[str, float]]:
     """The worker up for a model's weights (a videomodels card id): the LLM down, the worker told of every weights
     folder, another model in memory freed first (two 20 GB models never share it), Ref2VA's weights seen. -> the LoRA
@@ -152,39 +240,22 @@ async def engine(job: Job, model: str, loras: list[dict], ref: bool = False) -> 
     card = videomodels.card(model)
     if (missing := videomodels.weights_missing(card)):
         raise EngineError(i18n.L(f"{card.name}: нет файлов " + ", ".join(missing) + " («Модели и настройки»)", f"{card.name}: missing files " + ", ".join(missing) + " («Models and settings»)"))
-    await llm.SERVER.stop()   # normally already down: a writer job stops it after itself
-    await COMFY.ensure()
-    from .engine.worker import model_folders
-    if (getattr(COMFY, "folders", None) is not None and COMFY.folders != model_folders()) or \
-            getattr(COMFY, "attention", config.COMFY_ATTENTION) != config.COMFY_ATTENTION:
-        job.phase = "starting"   # a weights folder appeared since the worker started (a download): it must know it
-        await COMFY.stop()
-        await COMFY.ensure()
-    if getattr(COMFY, "model", "h3") != card.id:
-        if COMFY.warm:
-            job.phase = "loading"
-            await COMFY.free()   # another model is in memory: out with it first
-            if _worker_bloated():
-                job.phase = "starting"   # what free() left still fills the RAM: a fresh process instead
-                await COMFY.stop()
-                await COMFY.ensure()
-        COMFY.model = card.id
+    await worker_for(job, card.id)
     if ref:
         await _ref_models(job)
     return await comfy_loras(job, loras)
 
 
-WORKER_RAM_SHARE = 0.5   # a local worker holding more of the RAM than this after free() is restarted on a model swap
-
-
 def _worker_bloated() -> bool:
     """The local worker still holds most of the RAM after unloading: loading the next model's 10+ GB beside it is
-    where torch died with an access violation (2026-11-04)."""
+    where torch died with an access violation (2026-11-04). The share depends on the machine's RAM (plan P1): 0.35 on
+    32 GB (a 21 GB model's torch arenas are still charged to the process), 0.5 on the studio's 16 GB / 62 GB target,
+    0.55 from 48 GB (memory.worker_ram_share)."""
     if config.ENGINE == "remote" or not COMFY.pid:
         return False
-    from . import sysinfo
+    from . import memory, sysinfo
     held, ram = sysinfo.process_ram(COMFY.stats_pid), sysinfo.ram()
-    return bool(held and ram and held > ram["total"] * WORKER_RAM_SHARE)
+    return bool(held and ram and held > ram["total"] * memory.worker_ram_share(ram["total"]))
 
 
 def _worker_died() -> bool:
@@ -294,15 +365,17 @@ async def encode_ahead(job: Job, scene_graphs: list[dict]) -> int:
     keys = list(dict.fromkeys(k for k in map(graphs.te_key, scene_graphs) if k))
     if not config.H3_TE_AHEAD or len(keys) < 2:
         return 0   # one scene: its own graph loads the TE the same once
-    g: dict = {}
-    for n, sg in enumerate(scene_graphs):
-        if (k := graphs.te_key(sg)) in keys and not any(x.get("inputs", {}).get("key") == k for x in g.values()):
-            g.update(graphs.text_part(sg, f"te{n}_", k))
+    g = ahead_graph(scene_graphs, keys)
     try:
         await engine(job, "h3", [])
         job.phase, job.step = "encoding", 0
         t0 = time.time()
-        await COMFY.run(g, lambda node: None, lambda value, maximum, node: None)
+        _AHEAD["n"] += 1   # the writer keeps out of the RAM while the encoder pass runs (memory.writer_parallel)
+        try:
+            await COMFY.run(g, lambda node: None, lambda value, maximum, node: None, generation=False)
+        finally:
+            _AHEAD["n"] -= 1
+        COMFY.warm = False   # the graph's RemiqoraUnload unloaded the text encoder: no model is in the worker now
         job.progress.setdefault("te_ahead", []).append({"scenes": len(keys), "seconds": round(time.time() - t0, 1)})
     except Interrupted:
         raise
@@ -313,9 +386,30 @@ async def encode_ahead(job: Job, scene_graphs: list[dict]) -> int:
     return len(keys)
 
 
+def ahead_graph(scene_graphs: list[dict], keys: list[str]) -> dict:
+    """The pass-ahead graph: each scene's text part once per key (graphs.text_part: its loaders, its H3 node and a
+    RemiqoraKeep), ended by ONE RemiqoraUnload (h3nodes.py) linked after the last keep: it unloads the text encoder
+    from the card and the RAM before the first scene loads its UNET, and keeps STORE (plan P2)."""
+    g: dict = {}
+    for n, sg in enumerate(scene_graphs):
+        if (k := graphs.te_key(sg)) in keys and not any(x.get("inputs", {}).get("key") == k for x in g.values()):
+            g.update(graphs.text_part(sg, f"te{n}_", k))
+    keeps = [nid for nid, node in g.items() if node.get("class_type") == "RemiqoraKeep"]
+    if keeps:
+        g["te_unload"] = {"class_type": "RemiqoraUnload", "inputs": {"conditioning": [keeps[-1], 0]}}
+    return g
+
+
 # the conditionings the worker keeps (h3nodes.STORE) by graphs.te_key: a scene with one of these takes it from there
-# (graphs.use_kept); one the worker has lost since (a restart, «free», more than it keeps) is encoded by the node itself
+# (graphs.use_kept); one the worker has lost since (a restart, more than it keeps) is encoded by the node itself. The
+# worker's «free» keeps STORE (plan P3): a pause or a model switch no longer loses the pass ahead.
 KEPT: set[str] = set()
+_AHEAD = {"n": 0}   # text-encoder passes ahead running now (jobs.encode_ahead): no writer beside them
+
+
+def encoding_ahead() -> bool:
+    """A text-encoder pass ahead is running (llm.session keeps the GPU worker free of the writer then)."""
+    return _AHEAD["n"] > 0
 
 
 async def _run_scene(job: Job) -> None:

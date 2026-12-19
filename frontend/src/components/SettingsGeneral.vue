@@ -40,6 +40,34 @@ async function pick(tl: Record<string, any>) {
 // the writer's model: the default for every job, and the one the app uses now
 const llmDefault = (name: string) => setting({ LLM_MODEL: name }).then(loadLlms).then(() => { if (S.llms?.default) { S.llm = S.llms.default; keep() } })
 const attention = computed(() => (snap.value?.engine.params || []).find((p: any) => p.key === 'COMFY_ATTENTION'))
+const pause = computed(() => snap.value?.pause)
+// the memory profile (plan P1): what this computer has, how the worker and the writer use it
+const mem = computed(() => snap.value?.memory)
+const fmtGb = (v?: number | null) => (v ? `${v} ${t('common.gb')}` : '—')
+const detectedText = computed(() => {
+  const d = mem.value?.detected
+  if (!d) return ''
+  const parts = [`${t('settings.memoryVram')}: ${fmtGb(d.vram_gb)}`, `${t('settings.memoryRam')}: ${fmtGb(d.ram_gb)}`]
+  if (d.commit) parts.push(`${t('settings.memoryCommit')}: ${fmtGb(d.commit.limit)} (${t('settings.memoryPagefile')} ${fmtGb(d.commit.pagefile)})`)
+  return parts.join(' · ')
+})
+// Windows: a 21 GB model asks for twice its size of commit at the first open (h3worker.py); low/cpu profiles stream it
+const pagefileLow = computed(() => {
+  const m = mem.value, c = m?.detected?.commit
+  return !!(m && c && m.profile.offload !== 'high' && c.pagefile < 24)
+})
+// 0 = no pause; otherwise «45 s», «1 min 30 s», «20 min»
+function fmtPause(s: number) {
+  if (!s) return t('settings.pauseOff')
+  const m = Math.floor(s / 60), r = s % 60
+  if (!m) return `${r} ${t('common.s')}`
+  return r ? `${m} ${t('common.min')} ${r} ${t('common.s')}` : `${m} ${t('common.min')}`
+}
+// LLM_KEEP_ALIVE: 0 = the writer stops after its job, else «1 min», «5 min» …
+function fmtKeep(s: number) {
+  if (!s) return t('settings.keepAliveOff')
+  return `${Math.round(s / 60)} ${t('common.min')}`
+}
 const away = computed(() => snap.value?.engine.mode && snap.value.engine.mode !== 'local')
 const gbs = (v?: number | null) => (v ? `${v.toFixed(1)} ${t('common.gb')}` : '')
 
@@ -89,6 +117,49 @@ onUnmounted(() => clearTimeout(timer))
           <span class="muted small">{{ t('settings.extraArgsNote') }}</span></div>
       </section>
 
+      <!-- Профиль памяти -->
+      <section v-if="mem" class="m-card" aria-labelledby="set-memory">
+        <div class="m-title"><h2 id="set-memory">{{ t('settings.memory') }}</h2></div>
+        <p class="muted">{{ t('settings.memorySub') }}</p>
+        <div class="set-field"><span class="lbl">{{ t('settings.memoryDetected') }}</span>
+          <code class="mono">{{ detectedText }}</code>
+          <span class="muted small">{{ t('settings.memoryNow', { mode: t(`settings.offloadMode.${mem.profile.offload}`), writer: t(`settings.writerMode.${mem.profile.writer_device}`) }) }}</span></div>
+        <div class="row2">
+          <label class="stack"><span class="lbl">{{ t('settings.offload') }} <HelpQ id="settings" :term="t('settings.offload')" :title="t('settings.offload')" :text="t('settings.offloadNote')" /></span>
+            <select class="field-in" :value="mem.values.OFFLOAD_MODE" @change="setting({ OFFLOAD_MODE: val($event) })">
+              <option v-for="m in mem.offload_modes" :key="m" :value="m">{{ t(`settings.offloadMode.${m}`) }}</option></select>
+            <span class="muted small">{{ t('settings.offloadNote') }}</span></label>
+          <label class="stack"><span class="lbl">{{ t('settings.writerDevice') }} <HelpQ id="settings" :term="t('settings.writerDevice')" :title="t('settings.writerDevice')" :text="t('settings.writerNote')" /></span>
+            <select class="field-in" :value="mem.values.WRITER_DEVICE" @change="setting({ WRITER_DEVICE: val($event) })">
+              <option v-for="m in mem.writer_modes" :key="m" :value="m">{{ t(`settings.writerMode.${m}`) }}</option>
+              <option v-if="/^split:\d+$/.test(mem.values.WRITER_DEVICE)" :value="mem.values.WRITER_DEVICE">{{ mem.values.WRITER_DEVICE }}</option></select>
+            <span class="muted small">{{ t('settings.writerNote') }}</span></label>
+          <label class="stack"><span class="lbl">{{ t('settings.textEncoder') }} <HelpQ id="settings" :term="t('settings.textEncoder')" :title="t('settings.textEncoder')" :text="t('settings.textEncoderNote')" /></span>
+            <select class="field-in" :value="mem.values.TEXT_ENCODER_DEVICE" @change="setting({ TEXT_ENCODER_DEVICE: val($event) })">
+              <option v-for="m in mem.text_encoder_modes" :key="m" :value="m">{{ t(`settings.textEncoderMode.${m}`) }}</option></select>
+            <span class="muted small">{{ t('settings.textEncoderNote') }}</span></label>
+          <label class="stack"><span class="lbl">{{ t('settings.vramBudget') }}</span>
+            <input class="field-in" type="number" min="0" max="256" step="0.5" :value="mem.values.VRAM_BUDGET_GB" @change="setting({ VRAM_BUDGET_GB: +val($event) })">
+            <span class="muted small">{{ t('settings.vramBudgetNote') }}</span></label>
+        </div>
+        <div class="set-field"><span class="lbl">{{ t('settings.workerArgs') }}</span>
+          <code class="mono">{{ (mem.worker_args || []).join(' ') || t('settings.workerArgsNone') }}</code>
+          <span class="muted small">{{ t('settings.memoryNote') }}</span></div>
+        <p v-if="pagefileLow" class="warn-line"><Icon name="warn" :size="14" />{{ t('settings.pagefileWarn', { gb: mem.detected.commit.pagefile }) }}</p>
+      </section>
+
+      <!-- Пауза между генерациями -->
+      <section class="m-card" aria-labelledby="set-pause">
+        <div class="m-title"><h2 id="set-pause">{{ t('settings.pause') }}</h2></div>
+        <p class="muted">{{ t('settings.pauseSub') }}</p>
+        <div v-if="pause" class="set-field">
+          <label class="stack"><span class="lbl">{{ t('settings.pauseValue') }} <HelpQ id="settings" :term="t('settings.pause')" :title="t('settings.pause')" :text="t('settings.pauseNote')" /></span>
+            <select class="field-in" :value="pause.value" @change="setting({ GEN_PAUSE: +val($event) })">
+              <option v-for="s in pause.choices" :key="s" :value="s">{{ fmtPause(s) }}</option></select></label>
+          <span class="muted small">{{ t('settings.pauseNote') }}</span>
+        </div>
+      </section>
+
       <!-- Папки и инструменты -->
       <section class="m-card" aria-labelledby="set-folders">
         <div class="m-title"><h2 id="set-folders">{{ t('settings.folders') }}</h2></div>
@@ -126,6 +197,10 @@ onUnmounted(() => clearTimeout(timer))
           <label class="stack"><span class="lbl">{{ t('settings.context') }} <HelpQ id="settings" term="Контекст" :title="t('settings.context')" /></span>
             <select class="field-in" :value="snap.writer.ctx" @change="setting({ LLM_CTX: +val($event) })">
               <option v-for="c in snap.writer.contexts" :key="c" :value="c">{{ t('models.tokens', { n: c.toLocaleString(currentLocale() === 'ru' ? 'ru-RU' : 'en-US') }) }}</option></select></label>
+          <label class="stack"><span class="lbl">{{ t('settings.keepAlive') }} <HelpQ id="settings" :term="t('settings.keepAlive')" :title="t('settings.keepAlive')" :text="t('settings.keepAliveNote')" /></span>
+            <select class="field-in" :value="snap.writer.keep_alive" @change="setting({ LLM_KEEP_ALIVE: +val($event) })">
+              <option v-for="s in snap.writer.keep_alive_choices" :key="s" :value="s">{{ fmtKeep(s) }}</option></select>
+            <span class="muted small">{{ t('settings.keepAliveNote') }}</span></label>
           <label v-if="textLang" class="stack"><span class="lbl">{{ t('settings.textLang') }} <HelpQ id="settings" term="Язык текстов" :title="t('settings.textLang')" /></span>
             <select class="field-in" :value="textLang.text" @change="setTextLang(val($event))">
               <option v-for="l in textLang.langs" :key="l.code" :value="l.code">{{ currentLocale() === 'en' ? l.en || l.name : l.name }}</option></select></label>

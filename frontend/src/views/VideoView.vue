@@ -67,7 +67,7 @@ const againLabel = computed(() => (est.value && est.value.reedit ? t('video.agai
 const stages = computed(() => {
   const j = run.value, sv = saved.value, e = est.value, list: { state: string; text: string; note: string }[] = []
   list.push({ state: 'ok', text: t('video.stage.board'), note: t('video.scenesN', n.value) })
-  if (j) list.push({ state: j.phase === 'starting' || j.phase === 'loading' ? 'now' : 'ok', text: t('video.stage.model'), note: j.phase === 'starting' ? t('video.stage.starting') : j.phase === 'loading' ? t('video.stage.loading') : t('video.stage.inMemory') })
+  if (j) list.push({ state: j.phase === 'starting' || j.phase === 'loading' || j.phase === 'pause' ? 'now' : 'ok', text: t('video.stage.model'), note: j.phase === 'pause' && j.progress?.pause ? t('video.stage.pause', { s: Math.ceil(j.progress.pause.remaining || 0) }) : j.phase === 'starting' ? t('video.stage.starting') : j.phase === 'loading' ? t('video.stage.loading') : t('video.stage.inMemory') })
   list.push({ state: ready.value === n.value ? 'ok' : j && stage.value === 'shooting' ? 'now' : '', text: t('video.stage.scenes', { n: n.value }), note: `${ready.value} / ${n.value}` })
   list.push({ state: stage.value === 'assembling' ? 'now' : !j && sv && sv.video && !(e && e.reedit) ? 'ok' : '', text: P.proj?.edit ? t('video.stage.joinMontage') : t('video.stage.join'),
     note: e && e.reedit && !j ? t('video.stage.montageChanged') : sv && sv.video && !j ? '' : `~5 ${t('common.s')}` })
@@ -100,7 +100,8 @@ onUnmounted(() => off?.())
         <span class="lbl title-row">{{ run ? t('video.left') : job ? t('video.inQueue') : saved ? (saved.complete ? t('video.ready') : t('video.notAll')) : t('video.title') }}</span>
         <span class="big">{{ run ? `~${mins(left)}` : saved ? (saved.complete ? dur(saved.duration || p.seconds || saved.shots.length * 5) : `${saved.shots.length} / ${n}`) : '—' }}</span>
         <div class="bar"><i :style="{ width: `${Math.round((ready / n) * 100)}%` }" /></div>
-        <span class="muted" style="font-size:13px">{{ QL[q] || q }} · {{ out }}</span></div>
+        <span class="muted" style="font-size:13px">{{ QL[q] || q }} · {{ out }}</span>
+        <span v-if="run?.phase === 'pause' && run.progress?.pause" class="muted" style="font-size:13px">{{ t('video.stage.pause', { s: Math.ceil(run.progress.pause.remaining || 0) }) }}</span></div>
       <!-- the list of stages is for a shoot going on or not finished; a finished video says it all in the summary above -->
       <ol v-if="run || !allDone" class="stages">
         <li v-for="x in stages" :key="x.text" :class="x.state"><span>{{ x.state === 'ok' ? '✓' : x.state === 'now' ? '●' : '○' }}</span><span>{{ x.text }}</span><span>{{ x.note }}</span></li>

@@ -47,6 +47,7 @@ function actText(j: Job | undefined, nq: number) {
   const pr = j.progress || {}
   // phase 10: the model that shoots; phase 11: the scene being shot may have its own
   const who = h((pr.current != null && pr.scenes?.[pr.current]?.model) || j.params?.model || 'H3')
+  if (j.phase === 'pause' && pr.pause) return `<b>${who}</b> · ${t('status.pausing', { s: Math.max(0, Math.round(pr.pause.remaining ?? 0)) })}`
   const step = () => (j.phase === 'sampling' && j.steps ? ` · ${t('status.step', { step: j.step, steps: j.steps })}`
     : j.phase === 'loading' || j.phase === 'starting' ? ` · <span class="warn-t">${t('status.loadingModel')}</span>` : '')
   if (stageKind(j) === 'render') {   // «Песня → клип» at its render stage too

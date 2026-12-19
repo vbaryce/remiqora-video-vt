@@ -41,7 +41,20 @@ COMFY_OUTPUT = Path(os.environ.get("COMFY_OUTPUT", str(ROOT / "data" / "comfy" /
 COMFY_ATTENTION = os.environ.get("COMFY_ATTENTION", "sdpa").strip().lower()
 if COMFY_ATTENTION not in ("sdpa", "ck"):
     COMFY_ATTENTION = "sdpa"
-COMFY_ARGS = os.environ.get("COMFY_ARGS", "").split()   # raw extra ComfyUI arguments, for experiments
+COMFY_ARGS = os.environ.get("COMFY_ARGS", "").split()   # raw extra ComfyUI arguments, for experiments (win over the profile's)
+# The memory profile (app/memory.py, plan P1): the studio was built for 16 GB of VRAM / 62 GB of RAM. OFFLOAD_MODE:
+# auto | high | low | cpu (auto: under 6 GB VRAM -> cpu, 6..12 -> low, 12 and more -> high, no card seen -> high).
+# VRAM_BUDGET_GB: the card's video memory, 0 = detected (nvidia-smi). WRITER_DEVICE: auto | gpu | cpu | split:N
+# (auto: gpu in the high profile, cpu in low and cpu profiles). All three are on «Settings» → «General».
+OFFLOAD_MODE = os.environ.get("OFFLOAD_MODE", "auto").strip().lower()
+try:
+    VRAM_BUDGET_GB = float(os.environ.get("VRAM_BUDGET_GB", "0") or 0)
+except ValueError:
+    VRAM_BUDGET_GB = 0.0
+WRITER_DEVICE = os.environ.get("WRITER_DEVICE", "auto").strip().lower()
+# TEXT_ENCODER_DEVICE (plan P2): where the CLIPLoader / LTXAVTextEncoderLoader nodes run - auto | gpu | cpu. auto: cpu
+# (the RAM) in the low and cpu profiles, the GPU ("default") in high; gpu = always the GPU, cpu = always the RAM.
+TEXT_ENCODER_DEVICE = os.environ.get("TEXT_ENCODER_DEVICE", "auto").strip().lower()
 # ENGINE=remote: the worker runs on another machine (cloud/worker_server.py on a RunPod pod); the studio sends it the
 # graphs and their input files and takes the results back. Everything else (writer, montage, RTX, RIFE) stays here.
 ENGINE = os.environ.get("ENGINE", "local")
@@ -160,6 +173,23 @@ LLM_DIRS = _paths("LLM_DIRS", f"{MODELS / 'llm'};{_lmstudio_models()}")
 LLM_MODEL = os.environ.get("LLM_MODEL", "gemma-4-E4B")   # the default: the first model whose file name contains this
 LLM_PORT = int(os.environ.get("LLM_PORT", "8191"))
 LLM_CTX = int(os.environ.get("LLM_CTX", "16384"))
+# LLM_KEEP_ALIVE (plan P2): seconds the writer's llama-server stays up after an LLM job (0 = stopped at once, as before;
+# a GPU job, a settings change or closing the studio stops it sooner). Also on «Settings» → «General».
+try:
+    LLM_KEEP_ALIVE = max(0, min(3600, int(os.environ.get("LLM_KEEP_ALIVE", "0") or 0)))
+except ValueError:
+    LLM_KEEP_ALIVE = 0
+LLM_KEEP_ALIVE_CHOICES = (0, 60, 300, 900, 1800, 3600)
+
+# The pause between two generations of the worker (app/pauses.py): a storyboard's scenes, a graph's nodes, the lab's
+# queued scenes. Seconds: 0 = no pause; 30 s .. 5 min by 30 s, 5 .. 10 min by 1 min, 10 .. 20 min by 2 min.
+GEN_PAUSE_CHOICES = (0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 360, 420, 480, 540, 600, 720, 840, 960, 1080, 1200)
+try:
+    GEN_PAUSE = int(os.environ.get("GEN_PAUSE", "0"))
+except ValueError:
+    GEN_PAUSE = 0
+if GEN_PAUSE not in GEN_PAUSE_CHOICES:
+    GEN_PAUSE = 0
 
 OUTPUT_DIR = ROOT / "outputs"
 DATA_DIR = ROOT / "data"

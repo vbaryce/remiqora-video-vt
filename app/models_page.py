@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from . import config, downloads, i18n, lora_prefs, settings
+from . import config, downloads, i18n, lora_prefs, memory, settings, sysinfo
 from .engine.worker import KINDS
 from .cloud import state as cloud_state
 
@@ -280,6 +280,7 @@ def _llm_view() -> dict:
         size = m.bytes or (m.path.stat().st_size + (m.mmproj.stat().st_size if m.mmproj else 0))   # a cloud model: its size from the server
         ms.append({**m.public(), "path": str(m.path), "gb": _gb(size), "default": m.id == default})
     return {"models": ms, "dirs": [str(d) for d in config.LLM_DIRS], "ctx": config.LLM_CTX, "contexts": list(settings.CONTEXTS),
+            "keep_alive": int(config.LLM_KEEP_ALIVE), "keep_alive_choices": list(config.LLM_KEEP_ALIVE_CHOICES),
             "server": str(config.LLAMA_SERVER_BIN), "server_ok": config.ENGINE == "remote" or config.LLAMA_SERVER_BIN.exists(),
             "dest": str(config.LLM_DIRS[-1]) if config.LLM_DIRS else None}
 
@@ -454,12 +455,27 @@ def app_settings() -> dict:
     ]
     tools = [*tools_view(), _tool("H3_REF_DIR", i18n.L("Папка Ref2VA", "Ref2VA folder"), i18n.L("В ней diffusion_models и loras", "Holds diffusion_models and loras"), "folder")]
     default = next((m["name"] for m in llm_view["models"] if m["default"]), None)
+    prof = memory.profile()   # the memory profile (plan P1): what this computer has and how the worker and the writer use it
     return {
         "engine": {"params": _param_rows(ENGINE_PARAMS), "mode": cloud_state.load()["mode"], "state": COMFY.state(),
                    "extra_args": " ".join(config.COMFY_ARGS)},
+        "memory": {
+            "detected": {"vram_gb": prof["vram_gb"], "ram_gb": prof["ram_gb"], "commit": sysinfo.commit()},
+            "profile": {k: prof[k] for k in ("offload", "vram_budget_gb", "reserve_vram_gb", "writer_device", "writer_ngl",
+                                            "writer_ctx", "text_encoder_device", "worker_ram_share")},
+            "values": {k: getattr(config, k) for k in settings.PROFILE},
+            "defaults": {k: settings.DEFAULTS[k] for k in settings.PROFILE},
+            "own": {k: k in settings.own() for k in settings.PROFILE},
+            "offload_modes": list(memory.OFFLOAD_MODES), "writer_modes": list(memory.WRITER_MODES),
+            "text_encoder_modes": list(memory.TEXT_ENCODER_MODES),
+            "worker_args": memory.worker_args(prof),
+        },
         "folders": folders_, "tools": tools,
+        "pause": {"value": int(config.GEN_PAUSE), "choices": list(config.GEN_PAUSE_CHOICES), "default": settings.DEFAULTS["GEN_PAUSE"],
+                  "own": "GEN_PAUSE" in settings.own()},
         "writer": {"models": [{"name": m["name"], "gb": m["gb"], "default": m["default"]} for m in llm_view["models"]], "default": default,
-                   "ctx": llm_view["ctx"], "contexts": llm_view["contexts"], "server_ok": llm_view["server_ok"]},
+                   "ctx": llm_view["ctx"], "contexts": llm_view["contexts"], "server_ok": llm_view["server_ok"],
+                   "keep_alive": llm_view["keep_alive"], "keep_alive_choices": llm_view["keep_alive_choices"]},
         "values": settings.current(),
     }
 

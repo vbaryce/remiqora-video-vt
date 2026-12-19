@@ -281,8 +281,11 @@ class LlamaServer:
         if await asyncio.to_thread(_port_open):
             raise LLMError(i18n.L(f"Порт {config.LLM_PORT} занят другим процессом (LLM_PORT в .env)",
                                       f"Port {config.LLM_PORT} is taken by another process (LLM_PORT in .env)"))
+        from .. import memory
+        ngl = memory.profile()["writer_ngl"]   # plan P1: 99 on a 12 GB+ card, 0 (the 32 GB of RAM) in the low and cpu profiles
+        ctx = memory.writer_ctx()              # plan P2: the CPU writer gets half the context (8192)
         cmd = [str(config.LLAMA_SERVER_BIN), "-m", str(m.path), "--host", "127.0.0.1", "--port", str(config.LLM_PORT),
-               "-c", str(config.LLM_CTX), "-ngl", "99",
+               "-c", str(ctx), "-ngl", str(ngl), *memory.writer_args(),   # CPU writer: -ctk/-ctv q8_0, -fa on, --no-mmap
                "-np", "1",        # one slot: the whole context is this job's
                "--jinja",         # the model's chat template, so `enable_thinking: false` reaches it
                "--no-webui"]
@@ -356,6 +359,7 @@ class Writer:
 
     def __init__(self) -> None:
         self.local, self.remote = LlamaServer(), RemoteLlama()
+        self._later: Optional[asyncio.Task] = None   # LLM_KEEP_ALIVE: the local server's stop timer
 
     def current(self):
         return self.remote if cloud() else self.local
@@ -372,7 +376,31 @@ class Writer:
         await self.current().start(m)
 
     async def stop(self) -> None:
+        self.cancel_hold()
         await self.current().stop()
+
+    def hold(self, seconds: int) -> None:
+        """Keep the local llama-server up for `seconds` after an LLM job (LLM_KEEP_ALIVE, plan P2): the next call of
+        the same model skips the 5-15 s load. stop() (a GPU job, a settings change, closing the studio) ends it sooner."""
+        self.cancel_hold()
+        if cloud() or seconds <= 0 or not self.local.pid or self.local.model is None:
+            return
+        m = self.local.model
+        self._later = asyncio.get_running_loop().create_task(self._stop_after(seconds, m))
+
+    def cancel_hold(self) -> None:
+        t, self._later = self._later, None
+        if t is not None and not t.done():
+            t.cancel()
+
+    async def _stop_after(self, seconds: int, m: LlmModel) -> None:
+        try:
+            await asyncio.sleep(seconds)
+        except asyncio.CancelledError:
+            return
+        self._later = None
+        if self.local.model is not None and self.local.model.path == m.path:
+            await self.local.stop()
 
 
 SERVER = Writer()
@@ -704,7 +732,12 @@ async def session(model_id: Optional[str] = None):
         finally:
             _depth["n"] -= 1
         return
-    await COMFY.free()
+    from .. import jobs, memory, sysinfo
+    prof = memory.profile()
+    unet = jobs._need_gb(getattr(COMFY, "model", "h3")) if getattr(COMFY, "warm", False) else 0.0   # the streaming model's file
+    # the GPU worker's models out first - unless this is the CPU writer and the RAM has room for both (plan P2)
+    if not memory.writer_parallel(prof, sysinfo.ram(), unet, encode=jobs.encoding_ahead()):
+        await COMFY.free()
     await SERVER.start(m)
     outer = _depth["n"] == 0
     _depth.update(n=_depth["n"] + 1, model=m.path)
@@ -714,4 +747,8 @@ async def session(model_id: Optional[str] = None):
         _depth["n"] -= 1
         if outer:
             _depth["model"] = None
-            await SERVER.stop()
+            delay = int(getattr(config, "LLM_KEEP_ALIVE", 0) or 0)
+            if delay > 0 and not cloud():
+                SERVER.hold(delay)   # the next call of this model reuses the running server (LLM_KEEP_ALIVE)
+            else:
+                await SERVER.stop()

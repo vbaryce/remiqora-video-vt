@@ -18,7 +18,6 @@ from typing import Optional
 from . import config, jobs, krea_loras, timings
 from .engine import other_graphs
 from .engine.comfy import COMFY, EngineError, output_files
-from .llm import client as llm
 from . import i18n
 
 MODEL = "krea2"   # what COMFY.model says while Krea is in the worker
@@ -75,22 +74,12 @@ async def _lora_names(items: list[dict]) -> list[tuple[str, float]]:
 
 async def ready(job: jobs.Job) -> None:
     """The worker up with Krea as its model: the writer's server down, a video model in memory out first (a picture here,
-    facefix.py's anchor frames)."""
+    facefix.py's anchor frames). The worker rules are jobs.worker_for's (folders, attention, memory profile, a bloated
+    process restarted after free()) - the same as for a video model."""
     if why := problem():
         raise EngineError(why)
     job.phase, job.step, job.steps = "starting", 0, config.KREA_STEPS
-    await llm.SERVER.stop()
-    await COMFY.ensure()
-    from .engine.worker import model_folders
-    if getattr(COMFY, "folders", None) is not None and COMFY.folders != model_folders():
-        job.phase = "starting"   # a weights or LoRA folder appeared since the worker started: it must know it
-        await COMFY.stop()
-        await COMFY.ensure()
-    if getattr(COMFY, "model", "h3") != MODEL:
-        if COMFY.warm:
-            job.phase = "loading"
-            await COMFY.free()   # a video model is in memory: out with it first
-        COMFY.model = MODEL
+    await jobs.worker_for(job, MODEL)
 
 
 async def generate(job: jobs.Job, prompt: str, seed: int, w: int, h: int, dest: Path, loras: list[dict] = ()) -> list[str]:
@@ -139,14 +128,8 @@ async def edit(job: jobs.Job, prompt: str, refs: list[Path], seed: int, w: int, 
     if why := edit_problem():
         raise EngineError(why)
     job.phase, job.step, job.steps = "starting", 0, config.FLUX2_STEPS
-    await llm.SERVER.stop()
-    await COMFY.ensure()
+    await jobs.worker_for(job, EDIT_MODEL)
     lora_names = await jobs.comfy_loras(job, list(loras))
-    if getattr(COMFY, "model", "h3") != EDIT_MODEL:
-        if COMFY.warm:
-            job.phase = "loading"
-            await COMFY.free()
-        COMFY.model = EDIT_MODEL
     names = []
     for i, p in enumerate(refs[:4]):   # ReferenceLatent takes any number; a scene's cast (up to three) and its place
         name = f"h3s_ref_{dest.stem}_{i}{p.suffix.lower()}"
