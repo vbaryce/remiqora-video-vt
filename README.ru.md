@@ -13,6 +13,26 @@
 
 <p align="center">🚧 В активной разработке — возможны несовместимые изменения, ошибки и шероховатости. Это ещё не стабильный выпуск.</p>
 
+<a id="todo-ru"></a>
+
+> [!IMPORTANT]
+> ## Что сделать: проверить этот форк на настоящем ПК с Windows
+>
+> Изменения для 8 ГБ видеопамяти / 32 ГБ ОЗУ написаны в облаке **без видеокарты, без Windows, без ядра ComfyUI, без весов моделей и без браузера**. Модульные тесты, сборка страницы и проверки desktop там прошли. **Ни одна сцена, ни установщик и ни один экран ещё не проверены по-настоящему.**
+>
+> Если вы человек или AI-агент за ПК с Windows: сначала прочитайте **[AGENTS.md](AGENTS.md)**. Там шаги установки, все команды тестов и проверки безопасности. Осталось сделать:
+>
+> - [ ] Установить на Windows из исходников (`setup_prereqs.bat`, `install.bat`, `setup_models.bat`) или установщиком и проверить, что `dev.bat` запускает приложение.
+> - [ ] Прогнать автоматические проверки: `tools\test_pauses.py`, `test_app_settings.py`, `test_memory.py`, `test_hybrid.py`, `test_p2llm.py`, `test_pipeline.py`, `test_p4.py`, `test_p5.py`, `test_worker_crash.py`, все `tools\test_*.py`, сборку frontend и тесты desktop.
+> - [ ] Проверить настоящий конвейер на карте: идея → раскадровка → 2–3 сцены (продолжение, пересъёмка, остановка и продолжение) → монтаж → финал.
+> - [ ] Проверить в интерфейсе паузу, тихие часы, «Пропустить паузу», ручную паузу и профиль памяти (RU и EN).
+> - [ ] Замерить реальный расход памяти на 8 ГБ видеопамяти / 32 ГБ ОЗУ через `tools\bench_memory.py` и `data\scene_log.jsonl`, записать цифры в [CHECKLIST.md](CHECKLIST.md).
+> - [ ] Пройти проверки безопасности из AGENTS.md: токены облака под DPAPI, https для удалённого воркера, закреплённые загрузки с SHA-256, согласие лицензии H3, сервер только на `127.0.0.1`, никаких секретов в git.
+> - [ ] Собрать установщик на Windows (`cd frontend && npm ci`, `cd desktop && npm ci && npm run dist`) и проверить его, включая предупреждение об ОЗУ меньше 32 ГБ.
+> - [ ] Подписать установщик, собрать RTX Video (`tools\rtxvsr\build.ps1`) и проверить `--disable-pinned-memory` в профиле `low`.
+>
+> Подробности и ход работы: [CHECKLIST.md](CHECKLIST.md) · [PLAN.md](PLAN.md) · [AGENTS.md](AGENTS.md).
+
 <p align="center">
   <img alt="Статус" src="https://img.shields.io/badge/статус-в%20разработке-eab308?style=flat-square">
   <a href="LICENSE"><img alt="Лицензия" src="https://img.shields.io/badge/лицензия-GPL--3.0-22c55e?style=flat-square"></a>
@@ -39,7 +59,8 @@
   <a href="#лаборатория">Лаборатория</a> ·
   <a href="#на-чём-построено">На чём построено</a> ·
   <a href="#лицензия-и-ответственность-за-созданное">Лицензия</a> ·
-  <a href="#-установка">Установка</a>
+  <a href="#-установка">Установка</a> ·
+  <a href="#todo-ru">Что сделать</a>
 </p>
 
 ---
@@ -410,7 +431,7 @@ H3 заранее не отмечена. При выборе H3 или Ref2VA п
 
 ![Установщик: загрузка движка и наборов, с паузой и докачкой](docs/screenshots/10-installer-download.png)
 
-**Скачать:** [Remiqora-Video-Setup-0.4.0.exe](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe) (v0.4.0, пре-релиз; суммы SHA-256 на странице [Releases](https://github.com/inikolax/remiqora-video/releases)).
+**Скачать:** [Remiqora-Video-Setup-0.4.0.exe](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe) (v0.4.0, пре-релиз; суммы SHA-256 на странице [Releases](https://github.com/inikolax/remiqora-video/releases)). Эта ссылка ведёт на релиз автора. **У этого форка пока нет опубликованного релиза**: соберите установщик локально командой ниже или дождитесь релиза на форке.
 
 `Remiqora-Video-Setup-<версия>.exe` ставится на пользователя, без прав администратора. При первом запуске мастер:
 

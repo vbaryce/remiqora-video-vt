@@ -13,6 +13,24 @@
 
 <p align="center">🚧 Actively in development — expect breaking changes, bugs, and rough edges. Not a stable release yet.</p>
 
+> [!IMPORTANT]
+> ## To do: test this fork on a real Windows PC
+>
+> The 8 GB VRAM / 32 GB RAM changes were written in a cloud environment **without a GPU, without Windows, without the ComfyUI core, without model weights and without a browser**. The unit tests, the page build and the desktop checks passed there. **No scene, no installer and no screen was tested for real yet.**
+>
+> If you are a person or an AI agent on the Windows PC: read **[AGENTS.md](AGENTS.md)** first. It has the install steps, every test command and the security checks. Still open:
+>
+> - [ ] Install on Windows from source (`setup_prereqs.bat`, `install.bat`, `setup_models.bat`) or with the installer, then check `dev.bat` starts the app.
+> - [ ] Run the automatic checks: `tools\test_pauses.py`, `test_app_settings.py`, `test_memory.py`, `test_hybrid.py`, `test_p2llm.py`, `test_pipeline.py`, `test_p4.py`, `test_p5.py`, `test_worker_crash.py`, all `tools\test_*.py`, the frontend build and the desktop tests.
+> - [ ] Test the real pipeline on the card: idea → storyboard → 2–3 scenes (continuation, retake, stop and continue) → montage → finish.
+> - [ ] Test the pause, the quiet hours, «Skip the pause», the manual pause and the memory profile in the UI (EN and RU).
+> - [ ] Measure the real memory use on 8 GB VRAM / 32 GB RAM with `tools\bench_memory.py` and `data\scene_log.jsonl`, then record the numbers in [CHECKLIST.md](CHECKLIST.md).
+> - [ ] Run the security checks from AGENTS.md: cloud tokens sealed with DPAPI, https remote worker, pinned downloads with SHA-256, H3 licence gate, server bound to `127.0.0.1` only, no secrets in git.
+> - [ ] Build the installer on Windows (`cd frontend && npm ci`, `cd desktop && npm ci && npm run dist`) and test it, including the RAM warning under 32 GB.
+> - [ ] Sign the installer, build RTX Video (`tools\rtxvsr\build.ps1`) and test `--disable-pinned-memory` in the `low` profile.
+>
+> Details and progress: [CHECKLIST.md](CHECKLIST.md) · [PLAN.md](PLAN.md) · [AGENTS.md](AGENTS.md).
+
 <p align="center">
   <img alt="Status" src="https://img.shields.io/badge/status-in%20development-eab308?style=flat-square">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-GPL--3.0-22c55e?style=flat-square"></a>
@@ -39,7 +57,8 @@
   <a href="#lab">Lab</a> ·
   <a href="#built-with">Built with</a> ·
   <a href="#license--liability-for-generated-content">License</a> ·
-  <a href="#-installation">Installation</a>
+  <a href="#-installation">Installation</a> ·
+  <a href="#to-do-test-this-fork-on-a-real-windows-pc">To do</a>
 </p>
 
 ---
@@ -410,7 +429,7 @@ Profiles: **Minimum** (the writer and LTX 2.3, ~51 GB, no Hugging Face token nee
 
 ![The installer: downloading the engine and the sets, with pause and resume](docs/screenshots/en/10-installer-download.png)
 
-**Download:** [Remiqora-Video-Setup-0.4.0.exe](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe) (v0.4.0, pre-release; SHA-256 sums on the [Releases](https://github.com/inikolax/remiqora-video/releases) page).
+**Download:** [Remiqora-Video-Setup-0.4.0.exe](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe) (v0.4.0, pre-release; SHA-256 sums on the [Releases](https://github.com/inikolax/remiqora-video/releases) page). That link is the upstream release. **This fork has no published release yet**: build the installer locally with the command below, or wait for a release on this fork.
 
 `Remiqora-Video-Setup-<version>.exe` installs per user, without administrator rights. On the first start the wizard:
 
