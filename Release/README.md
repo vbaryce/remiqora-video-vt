@@ -7,10 +7,10 @@ GitHub rejects files over 100 MB, so the installer is kept here in two parts:
 | File | Size (bytes) |
 | --- | ---: |
 | `Remiqora-Video-Setup-0.4.2.exe.001` | 67 108 864 |
-| `Remiqora-Video-Setup-0.4.2.exe.002` | 44 968 098 |
+| `Remiqora-Video-Setup-0.4.2.exe.002` | 45 926 193 |
 
-Whole installer: 112 076 962 bytes (106.9 MB).
-SHA-256: `45a6f64f0d180bd65b8e2f71d20fd45e64cdb268199fcf7958af67b60ec81720` (also in [SHA256SUMS.txt](SHA256SUMS.txt)).
+Whole installer: 113 035 057 bytes (107.8 MB).
+SHA-256: `e9fbacd397ce5c491618af65730f29bf5ac7f7507eb97538201733153791cd10` (also in [SHA256SUMS.txt](SHA256SUMS.txt)).
 
 ## Join the two parts
 
