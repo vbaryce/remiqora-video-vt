@@ -198,7 +198,7 @@ def scene(prompt: str, width: int, height: int, length: int, seed: int, prefix: 
     g[SAMPLE] = {"class_type": "SamplerCustomAdvanced", "inputs": {
         "noise": [NOISE, 0], "guider": [GUIDER, 0], "sampler": [SAMPLER_SEL, 0], "sigmas": [SCHED, 0], "latent_image": [H3, 1]}}
 
-    g[DECODE] = {"class_type": "VAEDecode", "inputs": {"samples": [SAMPLE, 0], "vae": [VAE, 0]}}
+    g[DECODE] = decode_node([SAMPLE, 0], [VAE, 0])
     g[ADECODE] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": [SAMPLE, 0], "vae": [AVAE, 0]}}
     if not pass2:
         tail(g, prefix, [DECODE, 0], [ADECODE, 0], (VIDEO, SAVE, LAST, SAVE_LAST))
@@ -223,7 +223,7 @@ def scene(prompt: str, width: int, height: int, length: int, seed: int, prefix: 
     g["p2sched"] = {"class_type": "BasicScheduler", "inputs": {"model": model, "scheduler": "simple", "steps": PASS2_STEPS, "denoise": PASS2_DENOISE}}
     g["p2sample"] = {"class_type": "SamplerCustomAdvanced", "inputs": {
         "noise": ["p2noise", 0], "guider": ["p2guider", 0], "sampler": [SAMPLER_SEL, 0], "sigmas": ["p2sched", 0], "latent_image": ["p2av", 0]}}
-    g["p2decode"] = {"class_type": "VAEDecode", "inputs": {"samples": ["p2sample", 0], "vae": [VAE, 0]}}
+    g["p2decode"] = decode_node(["p2sample", 0], [VAE, 0])
     g["p2adecode"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["p2sample", 0], "vae": [AVAE, 0]}}
     tail(g, prefix, ["p2decode", 0], ["p2adecode", 0], (VIDEO, SAVE, LAST, SAVE_LAST))
     return g
@@ -231,6 +231,18 @@ def scene(prompt: str, width: int, height: int, length: int, seed: int, prefix: 
 
 def _is_link(v) -> bool:
     return isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)
+
+
+# plan P7: the VAE decodes video tile by tile in the low and cpu profiles (memory.tiled_decode): less RAM at the decode,
+# the same picture up to the tile seams. TILED_DECODE=off in .env returns to the plain VAEDecode.
+H3_TILED_TILES = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 16}
+
+
+def decode_node(samples, vae, tiles: Optional[dict] = None) -> dict:
+    """VAEDecode, or VAEDecodeTiled (the core's node, the one LTX uses) when the profile decodes in tiles."""
+    if memory.tiled_decode():
+        return {"class_type": "VAEDecodeTiled", "inputs": {"samples": samples, "vae": vae, **(tiles or H3_TILED_TILES)}}
+    return {"class_type": "VAEDecode", "inputs": {"samples": samples, "vae": vae}}
 
 
 def te_key(g: dict) -> Optional[str]:

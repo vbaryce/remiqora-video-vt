@@ -241,3 +241,51 @@ Chaque phase se valide par : `tools/test_pauses.py`, `tools/test_app_settings.py
 
 - Ajoutés : `app/pauses.py`, `tools/test_pauses.py`, `PLAN.md`, `CHECKLIST.md`.
 - Modifiés : `app/config.py`, `app/engine/comfy.py`, `app/jobs.py`, `app/settings.py`, `app/models_page.py`, `.env.example`, `frontend/src/components/SettingsGeneral.vue`, `frontend/src/components/StatusBar.vue`, `frontend/src/views/VideoView.vue`, `frontend/src/locales/settings.ts`, `frontend/src/locales/status.ts`, `frontend/src/locales/video.ts`.
+
+---
+
+## 9. Lot P7 — usure du SSD : supprimer les écritures du page file
+
+Objectif : pendant une génération, le worker ne doit plus écrire dans le page file Windows. Ce qui a été fait, par
+étapes et sans changer le profil `high` :
+
+- **Mesure (`app/diskio.py`)** : une ligne par seconde dans `data\io\YYYYMMDD.csv` — octets écrits par le worker
+  (et ses enfants quand psutil est là), page file utilisé, RAM libre, pic RAM, VRAM utilisée, température GPU,
+  étape et steps/s. Résumé ajouté au journal des scènes (`written_mb`, `pagefile_peak_gb`, `pagefile_growth_gb`
+  dans `data\scene_log.jsonl`) ; `tools/bench_memory.py` écrit `data\bench_memory.csv`, contrôle les cibles
+  (écrit ≤ vidéo + 128 Mo, page file +0,5 Go max, température) et sert au tableau avant/après.
+- **A — poids en lecture seule (`app/engine/h3mmap.py`, `h3worker.py`)** : en `low` et `cpu` (`WEIGHTS_MMAP=auto`),
+  les `.safetensors` sont mappés avec `mmap.ACCESS_READ` (pages propres, sans copie, un mapping par fichier partagé
+  entre les tenseurs) et le modèle de diffusion reçoit `assign=True` : les paramètres **sont** les tenseurs mappés
+  (les couches quantifiées int8 convrot / fp8 gardent aussi le tenseur mappé). Plus de commit 2×, plus de copie
+  anonyme. Tout fichier inhabituel (en-tête, dtype) retombe sur le chargeur du cœur. `WEIGHTS_MMAP=off` = ancien
+  chargeur. La garde de chargement (`memory.load_check`) demande désormais 1× la taille + réserve (23,6 Go pour H3
+  sur 32 Go) en `ro_mmap`, 2× (47 Go) en `high`.
+- **B — un seul modèle à la fois (`jobs.shoot`, `_encode_scene_ahead`)** : une scène H3 seule, un retake ou une scène
+  non couverte par `encode_ahead` fait d'abord sa passe encodeur (graphe `text_part` + `RemiqoraUnload`), puis la
+  scène reprend le conditionnement gardé (`RemiqoraH3Cond`). L'encodeur (15,7 Go) et le UNET (21 Go) ne partagent
+  plus les 32 Go de RAM. Repli automatique sur le nœud H3 d'origine si la passe échoue. `KEPT` est oublié dès que
+  le worker s'arrête (pause, changement de profil, crash).
+- **C — moins d'épinglage** : `--disable-pinned-memory` est passé en `low` et `cpu` (le cœur épinglait sinon jusqu'à
+  40 % de la RAM via `cudaHostRegister`) ; l'écrivain CPU n'a plus `--no-mmap` (le GGUF de 8 Go reste mappé en
+  lecture seule au lieu d'être copié en RAM).
+- **D — garde-fou page file** : en `low` et `cpu`, si le page file augmente de plus de `PAGEFILE_GUARD_GB` (1 Go par
+  défaut) pendant 3 secondes de suite, la scène est interrompue (`COMFY.interrupt`) avec un message clair RU/EN
+  (pas de relance OOM). `0` désactive le garde-fou.
+- **E — décodage par morceaux** : en `low` et `cpu`, H3 et WAN décodent avec `VAEDecodeTiled` (comme LTX le faisait
+  déjà) ; `TILED_DECODE=off` revient au `VAEDecode` simple. `SaveVideo`/`CreateVideo` du cœur encodent déjà en
+  une passe via PyAV ; les PNG ne sont écrits que pour RIFE, après déchargement des modèles.
+- **F — hors ligne** : pas de nouvelle quantification dans ce lot (les poids int8 convrot actuels se chargent déjà
+  en lecture seule) ; les journaux restent bornés (500 lignes de scène, 120 lignes de timings, un JSON par réponse
+  LLM en cache).
+
+Critères d'acceptation (à vérifier sur le PC Windows 8 Go / 32 Go, voir AGENTS.md étape 3 point 11) : octets écrits
+≈ taille de la vidéo + journaux ; page file quasi plat pendant la scène ; image identique ; pas de baisse de vitesse
+non signalée. `high` (16 Go / 62 Go) reste sur l'ancien chargeur, le `VAEDecode` simple et sans passe encodeur par
+scène.
+
+Fichiers : ajoutés `app/diskio.py`, `app/engine/h3mmap.py`, `tools/test_diskio.py` ; modifiés `app/config.py`,
+`app/memory.py`, `app/jobs.py`, `app/timings.py`, `app/pauses.py`, `app/engine/h3worker.py`, `app/engine/worker.py`,
+`app/engine/graphs.py`, `app/engine/other_graphs.py`, `tools/bench_memory.py`, tests (`test_memory.py`,
+`test_p2llm.py`, `test_hybrid.py`, `test_p4.py`), `.env.example`, `AGENTS.md`, `README*.md`, `CHECKLIST.md`, aide et
+réglages de l'interface (`help*.ts`, `settings.ts`, `SettingsGeneral.vue`).

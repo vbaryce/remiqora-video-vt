@@ -260,6 +260,58 @@ if os.name == "nt":
 
     comfy.utils.load_torch_file = _load_torch_file_guarded
 
+# ---------- plan P7: weights mapped read-only, assigned as they are ----------
+# With --disable-dynamic-vram the core's loader reads .safetensors through safetensors' torch backend (copy-on-write
+# mapping: 2x the file's commit at the first get_tensor, then the weights are copied into anonymous RAM: what does not
+# fit in the RAM is paged out to the SSD). In the low and cpu profiles (ro_mmap) the files are mapped with
+# mmap.ACCESS_READ instead (h3mmap.py: clean file-backed pages, no copy, one mapping per file) and the diffusion
+# model's load_state_dict gets assign=True: the model's parameters ARE the mapped tensors. Nothing is written to the
+# page file for the weights; a file the mapping can't read (unusual layout, unknown dtype) goes through the core's
+# loader as before. WEIGHTS_MMAP=off in .env turns this off.
+_RO_MMAP = bool(_mem.get("ro_mmap")) and not mm.aimdo_enabled
+if _RO_MMAP:
+    import torch  # noqa: E402
+    _mm_spec = importlib.util.spec_from_file_location("h3mmap", os.path.join(_here, "h3mmap.py"))
+    _h3mmap = importlib.util.module_from_spec(_mm_spec)
+    _mm_spec.loader.exec_module(_h3mmap)
+    try:
+        import comfy.storage as _cstorage
+    except Exception:  # noqa: BLE001
+        _cstorage = None
+    _load_torch_file_core = comfy.utils.load_torch_file   # the Windows commit guard above, or the core's own
+
+    def _ro_load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
+        name = str(ckpt).lower()
+        if name.endswith((".safetensors", ".sft")) and (device is None or str(device).startswith("cpu")):
+            try:
+                res = _h3mmap.load_torch_file(ckpt, torch, return_metadata=return_metadata)
+            except (_h3mmap.BadFile, OSError) as e:
+                print(f"[remiqora] ro mmap: {os.path.basename(str(ckpt))}: {e} - ComfyUI's loader", flush=True)
+            else:
+                sd = res[0] if return_metadata else res
+                if _cstorage is not None:
+                    try:
+                        _cstorage.annotate_state_dict(sd, ckpt)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return res
+        return _load_torch_file_core(ckpt, safe_load=safe_load, device=device, return_metadata=return_metadata)
+
+    comfy.utils.load_torch_file = _ro_load_torch_file
+
+    import comfy.model_base as _model_base  # noqa: E402
+    _base_load_model_weights = _model_base.BaseModel.load_model_weights
+
+    def _load_model_weights_assign(self, sd, unet_prefix="", assign=False):
+        """assign=True when the state dict is our read-only mapping: the parameter takes the mapped tensor itself
+        (no copy into anonymous RAM); quantized layers (int8 convrot, fp8) keep the tensor in their QuantizedTensor
+        the same way. The legacy loader's assign=False would copy every weight."""
+        if not assign and sd and any(getattr(t, "_remiqora_ro", False) for t in sd.values()):
+            assign = True
+        return _base_load_model_weights(self, sd, unet_prefix, assign=assign)
+
+    _model_base.BaseModel.load_model_weights = _load_model_weights_assign
+
 # the cache as the server sets it up (RAM pressure: the loaders' results - the models - stay between scenes). Its
 # thresholds follow the memory profile (app/memory.py): the low and cpu profiles keep a small share of the RAM for the
 # cache (5 %, 4 GB at most), so a 21 GB model streaming through 32 GB of RAM is not evicted by cached results; the
@@ -271,7 +323,8 @@ else:
 EXECUTOR = execution.PromptExecutor(SERVER, cache_type=execution.CacheType.RAM_PRESSURE,
                                     cache_args={"lru": 0, "ram": _cache_ram, "ram_inactive": _cache_inactive})
 print(f"[remiqora] memory profile {_OFFLOAD}: RAM {_RAM_GB:.1f} GB, cache {_cache_ram:.1f} / {_cache_inactive:.1f} GB, "
-      f"commit reserve {_COMMIT_RESERVE_GB:.2f} GB, args {' '.join(settings.get('args') or []) or 'default'}", flush=True)
+      f"commit reserve {_COMMIT_RESERVE_GB:.2f} GB, args {' '.join(settings.get('args') or []) or 'default'}"
+      f"{', weights mmap read-only + assign' if _RO_MMAP else ''}", flush=True)
 
 work: "queue.Queue[dict]" = queue.Queue()
 

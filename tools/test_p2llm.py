@@ -1,5 +1,6 @@
 """P2, the rest - the writer's low-profile settings and the P3 pipeline steps that need no GPU: the CPU writer's context
-(8192), its quantized KV cache / flash attention / --no-mmap, the command llama-server is started with, LLM_KEEP_ALIVE
+(8192), its quantized KV cache / flash attention (no --no-mmap since plan P7: the GGUF stays mapped read-only), the
+command llama-server is started with, LLM_KEEP_ALIVE
 (settings key, the timer that stops the server, session), the writer running beside a loaded GPU model only when the free
 RAM allows (memory.writer_parallel, llm.session, jobs.worker_for), STORE kept across the worker's free(), the unload
 before the montage/RTX/RIFE (render.finish), the shorter worker stop (5 s) and the text-encoder pass flag.
@@ -49,26 +50,19 @@ try:
        "GPU writer keeps LLM_CTX as it is")
 finally:
     config.LLM_CTX = real_ctx
-real_help = memory._server_help
-try:
-    memory._server_help = lambda s: "--no-mmap      do not memory-map the model\n"   # an older llama.cpp build
-    ok(memory.writer_args(LOW) == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--no-mmap"],
-       "low (32 GB), old build: -ctk q8_0 -ctv q8_0 -fa on --no-mmap")
-    ok(memory.writer_args(HIGH) == [], "high (GPU writer): no extra options, the command as it was")
-    ok(memory.writer_args(LOW16) == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"],
-       "16 GB of RAM: no --no-mmap (the page file stays in play)")
-    ok(memory.writer_args(memory.resolve(vram_gb=8.0, ram_gb=32.0, offload="high", writer="cpu"))
-       == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--no-mmap"], "a forced CPU writer in high gets them too")
-    ok(memory.writer_args(memory.resolve(vram_gb=8.0, ram_gb=32.0, offload="low", writer="split:20")) == [],
-       "split:20 (layers on the card): the GPU command as it was")
-    memory._server_help = lambda s: "  -lm,   --load-mode MODE   model loading mode (default: auto)\n  - none: no special loading mode\n"
-    ok(memory.writer_args(LOW) == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--load-mode", "none"],
-       "low (32 GB), b11896+ (no --no-mmap in its help): --load-mode none instead")
-    memory._server_help = lambda s: ""
-    ok(memory.writer_args(LOW) == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"],
-       "low (32 GB), unreadable --help: no mmap option passed")
-finally:
-    memory._server_help = real_help
+ok(memory.writer_args(LOW) == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"],
+   "low (32 GB): -ctk q8_0 -ctv q8_0 -fa on, no --no-mmap (plan P7: the GGUF stays mapped read-only)")
+ok(memory.writer_args(HIGH) == [], "high (GPU writer): no extra options, the command as it was")
+ok(memory.writer_args(LOW16) == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"],
+   "16 GB of RAM: the same options (no --no-mmap either)")
+ok(memory.writer_args(memory.resolve(vram_gb=8.0, ram_gb=32.0, offload="high", writer="cpu"))
+   == ["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"], "a forced CPU writer in high gets them too")
+ok(all("--no-mmap" not in memory.writer_args(memory.resolve(vram_gb=8.0, ram_gb=ram, offload="low"))
+       and "--load-mode" not in memory.writer_args(memory.resolve(vram_gb=8.0, ram_gb=ram, offload="low"))
+       for ram in (16.0, 32.0, 64.0, None)),
+   "never --no-mmap or --load-mode none (also b11896+): they copied the 8 GB GGUF into anonymous RAM")
+ok(memory.writer_args(memory.resolve(vram_gb=8.0, ram_gb=32.0, offload="low", writer="split:20")) == [],
+   "split:20 (layers on the card): the GPU command as it was")
 
 print("the writer's command reaches llama-server")
 real_bin, real_log, real_profile = config.LLAMA_SERVER_BIN, config.LLM_LOG, memory.profile
@@ -115,47 +109,13 @@ try:
     ok(cmd[cmd.index("-c") + 1] == "8192" and cmd[cmd.index("-ngl") + 1] == "0", "low: llama-server gets -c 8192 -ngl 0")
     ok(cmd[cmd.index("-ctk") + 1] == "q8_0" and cmd[cmd.index("-ctv") + 1] == "q8_0"
        and cmd[cmd.index("-fa") + 1] == "on" and "--no-mmap" not in cmd and "--load-mode" not in cmd,
-       "low: -ctk q8_0 -ctv q8_0 -fa on; an empty binary's --help cannot be read, so no mmap option")
+       "low: -ctk q8_0 -ctv q8_0 -fa on, no --no-mmap / --load-mode none (plan P7)")
     cmd = start_with(HIGH)
     ok(cmd[cmd.index("-c") + 1] == "16384" and cmd[cmd.index("-ngl") + 1] == "99" and "-ctk" not in cmd,
        "high: -c 16384 -ngl 99 and none of the CPU writer's options")
 finally:
     client.subprocess.Popen, client._healthy, client._port_open = real_popen, real_healthy, real_port
     config.LLAMA_SERVER_BIN, config.LLM_LOG, memory.profile = real_bin, real_log, real_profile
-
-print("the installed llama-server decides the no-mmap option")
-real_run = memory.subprocess.run
-try:
-    launched: list = []
-
-    class Help:
-        def __init__(self, text: str) -> None:
-            self.stdout = text.encode("utf-8")
-
-    with tempfile.TemporaryDirectory() as d:
-        exe = Path(d) / "llama-server.exe"
-        exe.write_bytes(b"MZ")
-        memory._help_cache.clear()
-        memory.subprocess.run = lambda *a, **k: (launched.append(a[0]) or Help("-lm, --load-mode MODE\n  - none: no special loading mode\n"))
-        ok(memory.mmap_flag(exe) == ["--load-mode", "none"], "b11896+ (--load-mode in --help, no --no-mmap): --load-mode none")
-        ok(memory.mmap_flag(exe) == ["--load-mode", "none"] and len(launched) == 1, "--help runs once: cached by path, size and mtime")
-        memory._help_cache.clear()
-        memory.subprocess.run = lambda *a, **k: (launched.append(a[0]) or Help("--no-mmap      do not memory-map the model\n"))
-        ok(memory.mmap_flag(exe) == ["--no-mmap"], "an older llama.cpp (--no-mmap in --help): --no-mmap as before")
-        memory._help_cache.clear()
-        memory.subprocess.run = lambda *a, **k: Help("usage: llama-server [options]\n")
-        ok(memory.mmap_flag(exe) == [], "--help with neither option: no flag passed")
-        memory._help_cache.clear()
-
-        def blocked(*a, **k):
-            raise OSError("blocked")
-
-        memory.subprocess.run = blocked
-        ok(memory.mmap_flag(exe) == [], "--help that cannot run: no flag passed")
-        ok(memory.mmap_flag(Path(d) / "missing.exe") == [], "a missing binary: no flag passed")
-        memory._help_cache.clear()
-finally:
-    memory.subprocess.run = real_run
 
 print("the writer beside a loaded GPU model")
 ok(memory.writer_parallel(LOW, {"used": 2.0, "total": 32.0}, 21.0) is True, "30 GB free for a 21 GB model + 6 GB: allowed")

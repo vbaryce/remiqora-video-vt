@@ -21,13 +21,14 @@
 > If you are a person or an AI agent on the Windows PC: read **[AGENTS.md](AGENTS.md)** first. It has the install steps, every test command and the security checks. Still open:
 >
 > - [ ] Install on Windows from source (`setup_prereqs.bat`, `install.bat`, `setup_models.bat`) or with the installer, then check `dev.bat` starts the app.
-> - [ ] Run the automatic checks: `tools\test_pauses.py`, `test_app_settings.py`, `test_memory.py`, `test_hybrid.py`, `test_p2llm.py`, `test_pipeline.py`, `test_p4.py`, `test_p5.py`, `test_worker_crash.py`, all `tools\test_*.py`, the frontend build and the desktop tests.
+> - [ ] Run the automatic checks: `tools\test_pauses.py`, `test_app_settings.py`, `test_memory.py`, `test_hybrid.py`, `test_p2llm.py`, `test_diskio.py`, `test_pipeline.py`, `test_p4.py`, `test_p5.py`, `test_worker_crash.py`, all `tools\test_*.py`, the frontend build and the desktop tests.
 > - [ ] Test the real pipeline on the card: idea → storyboard → 2–3 scenes (continuation, retake, stop and continue) → montage → finish.
 > - [ ] Test the pause, the quiet hours, «Skip the pause», the manual pause and the memory profile in the UI (EN and RU).
 > - [ ] Measure the real memory use on 8 GB VRAM / 32 GB RAM with `tools\bench_memory.py` and `data\scene_log.jsonl`, then record the numbers in [CHECKLIST.md](CHECKLIST.md).
+> - [ ] Plan P7 (page file / SSD wear): one H3 scene in `low`, check `data\io\YYYYMMDD.csv` (bytes written ≈ video + logs, page file flat), `tools\bench_memory.py` before/after, then the same scene in `high`. If a model fails with the read-only loader, set `WEIGHTS_MMAP=off` and report it.
 > - [ ] Run the security checks from AGENTS.md: cloud tokens sealed with DPAPI, https remote worker, pinned downloads with SHA-256, H3 licence gate, server bound to `127.0.0.1` only, no secrets in git.
 > - [ ] Build the installer on Windows (`cd frontend && npm ci`, `cd desktop && npm ci && npm run dist`) and test it, including the RAM warning under 32 GB.
-> - [ ] Sign the installer, build RTX Video (`tools\rtxvsr\build.ps1`) and test `--disable-pinned-memory` in the `low` profile.
+> - [ ] Sign the installer and build RTX Video (`tools\rtxvsr\build.ps1`). (`--disable-pinned-memory` is now passed by the `low` and `cpu` profiles themselves.)
 >
 > Details and progress: [CHECKLIST.md](CHECKLIST.md) · [PLAN.md](PLAN.md) · [AGENTS.md](AGENTS.md).
 
@@ -486,7 +487,7 @@ On a clean Windows 11 install, Smart App Control may switch itself on after a fe
 The studio still works on a 16 GB card and 62 GB of RAM as before; a smaller PC picks the other settings by itself:
 
 - **Memory profile** («Settings» → «General»): `auto` picks `cpu` under 6 GB of VRAM, `low` for 6–12 GB, `high` from 12 GB. `low` starts the engine with `--lowvram` (text encoders in the RAM, the model loaded in parts), keeps a margin of VRAM for the system and runs the writer on the CPU; `high` is the old behaviour. Keys: `OFFLOAD_MODE`, `WRITER_DEVICE`, `TEXT_ENCODER_DEVICE`, `VRAM_BUDGET_GB`.
-- **Page file and RAM**: a 21 GB model asks Windows for up to twice its size of commit; make the page file 24–32 GB. The setup checks the RAM and warns under 32 GB; «Settings» and the header panel show VRAM, RAM, commit and the page file.
+- **Page file and RAM**: with the read-only weights (plan P7: `WEIGHTS_MMAP`, on in `low` and `cpu`) the models are mapped read-only and assigned as they are: no copy into the RAM, no 2× commit, clean file-backed pages that Windows never writes to the page file. A small page file is then enough; 24–32 GB are only needed for the old loader (`WEIGHTS_MMAP=off`) and the `high` profile, which still asks Windows for up to twice a 21 GB model's size of commit. The CPU writer also reads its GGUF through llama.cpp's mmap (no `--no-mmap`), without pinning the RAM (`--disable-pinned-memory` in `low`/`cpu`), and the page file is watched during every scene (`PAGEFILE_GUARD_GB`, CSV in `data\io`). The setup checks the RAM and warns under 32 GB; «Settings» and the header panel show VRAM, RAM, commit and the page file.
 - **Writer and worker**: after a text job the writer stays up for `LLM_KEEP_ALIVE` seconds (0 by default; useful in CPU mode), and the worker unloads its models while the writer works. On a crowded card a cold worker or a nearly full card in the low profile restarts the engine before the scene.
 - **Pause and quiet hours**: `GEN_PAUSE` (0–20 min) unloads the models between generations; `PAUSE_FROM` / `PAUSE_TO` (HH:MM, e.g. 23:00 … 07:00, across midnight too) hold new generations; the header pause (15 min / 30 min / 1 h) holds the next one. «Skip the pause» lets a waiting job go on (`POST /api/pause`, `POST /api/pause/skip`, `POST /api/jobs/{id}/skip-pause`). A scene from the cache causes neither a pause nor an unload.
 - **Out of memory**: a job that runs out of memory unloads the models and retries once; if it fails again it stops, and a video scene falls back to the `draft` size instead of losing the whole video.

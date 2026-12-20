@@ -120,3 +120,26 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 # build interface (vue-tsc + vite)
 cd frontend && npm ci && npm run build
 ```
+
+---
+
+## Lot P7 — anti-usure SSD (page file) — implémenté, à valider sur le PC Windows
+
+Fait et vérifié ici (sans GPU ni Windows) :
+
+- [x] `app/diskio.py` : compteurs d'E/S disque, page file, RAM, VRAM, température, steps/s ; CSV 1 ligne/s dans `data\io\YYYYMMDD.csv` ; résumé dans le journal des scènes ; garde-fou page file (`PAGEFILE_GUARD_GB`).
+- [x] `app/engine/h3mmap.py` + `h3worker.py` : `.safetensors` mappés en lecture seule (`mmap.ACCESS_READ`) et assignés (`assign=True`) en `low`/`cpu` (`WEIGHTS_MMAP=auto`) ; repli sur le chargeur du cœur ; `high` inchangé.
+- [x] `--disable-pinned-memory` passé par les profils `low`/`cpu` ; `--no-mmap` retiré de l'écrivain CPU.
+- [x] Passe encodeur par scène (`jobs._encode_scene_ahead`) pour une scène H3 seule / un retake ; `KEPT` vidé à l'arrêt du worker ; `--disable-pinned-memory` et `VAEDecodeTiled` (H3, WAN) en `low`/`cpu`.
+- [x] Tests auto : `tools/test_diskio.py` (nouveau), `test_memory.py`, `test_hybrid.py`, `test_p2llm.py`, `test_p4.py` mis à jour — tous `all ok`.
+- [x] `tools/bench_memory.py` : octets écrits, page file (pic, croissance), température, `data\bench_memory.csv`, cibles avant/après.
+- [x] Aide RU/EN, réglages, `.env.example`, README, AGENTS.md, PLAN.md mis à jour ; frontend et installeur Windows reconstruits.
+
+À faire par l'utilisateur sur son PC (Windows, RTX, 8 Go / 32 Go) :
+
+- [ ] `tools\test_diskio.py` et les autres tests auto : `all ok`.
+- [ ] Une scène H3 brouillon en `low` : `data\io\YYYYMMDD.csv` — `written_bytes` final ≈ mp4 + journaux (quelques Mo), `pagefile_used_gb` plat ; `data\h3worker.log` montre `weights mmap read-only + assign` et aucune ligne `ro mmap: ... ComfyUI's loader`.
+- [ ] `tools\bench_memory.py --model h3 --quality draft --seconds 5` avant/après (ou `data\scene_log.jsonl` : `written_mb`, `pagefile_peak_gb`, `pagefile_growth_gb`) ; noter les chiffres et les secondes par scène.
+- [ ] Scène seule, retake, continuation, Ref2VA, LTX 2.5 / 2.3, WAN, Krea 2, FLUX.2 : pas de crash ni d'image différente ; sinon `WEIGHTS_MMAP=off` / `TILED_DECODE=off` et rapporter.
+- [ ] Profil `high` (16 Go / 62 Go) : comportement identique à avant.
+- [ ] Ensuite seulement : commit Git + release GitHub, puis essai éventuel d'un page file plus petit côté Windows (jamais par l'application).

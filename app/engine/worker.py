@@ -165,7 +165,8 @@ class Worker:
             settings = {"input": str(config.COMFY_INPUT), "output": str(config.COMFY_OUTPUT), "folders": self.folders,
                         "attention": config.COMFY_ATTENTION,
                         "memory": {"offload": mem["offload"], "reserve_gb": mem["reserve_vram_gb"], "ram_gb": mem["ram_gb"],
-                                   "vram_gb": mem["vram_gb"], "budget_gb": mem["vram_budget_gb"]},
+                                   "vram_gb": mem["vram_gb"], "budget_gb": mem["vram_budget_gb"],
+                                   "ro_mmap": bool(mem.get("ro_mmap"))},
                         "args": [*(["--use-ck-attention"] if config.COMFY_ATTENTION == "ck" else []), *memory.worker_args(mem),
                                  *config.COMFY_ARGS]}
             sfile = config.DATA_DIR / "h3worker.json"

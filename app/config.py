@@ -55,6 +55,28 @@ WRITER_DEVICE = os.environ.get("WRITER_DEVICE", "auto").strip().lower()
 # TEXT_ENCODER_DEVICE (plan P2): where the CLIPLoader / LTXAVTextEncoderLoader nodes run - auto | gpu | cpu. auto: cpu
 # (the RAM) in the low and cpu profiles, the GPU ("default") in high; gpu = always the GPU, cpu = always the RAM.
 TEXT_ENCODER_DEVICE = os.environ.get("TEXT_ENCODER_DEVICE", "auto").strip().lower()
+# Plan P7 (SSD wear of the page file). WEIGHTS_MMAP: auto | on | off - the worker maps .safetensors weights read-only
+# (mmap.ACCESS_READ, no copy into anonymous RAM: the pages stay clean and file-backed) and gives them to the model as
+# they are (assign=True) instead of copying them. auto: on in the low and cpu profiles, off in high (as before).
+# Use off if a model misbehaves with it (the worker then loads the old way).
+WEIGHTS_MMAP = os.environ.get("WEIGHTS_MMAP", "auto").strip().lower()
+if WEIGHTS_MMAP not in ("auto", "on", "off"):
+    WEIGHTS_MMAP = "auto"
+# TILED_DECODE: auto | on | off - H3 and WAN decode their video with VAEDecodeTiled (the VAE decodes tile by tile, as LTX
+# already does) in the low and cpu profiles: less RAM at the VAE decode, the same picture up to tile seams. auto: on in low
+# and cpu, off in high. off = the plain VAEDecode.
+TILED_DECODE = os.environ.get("TILED_DECODE", "auto").strip().lower()
+if TILED_DECODE not in ("auto", "on", "off"):
+    TILED_DECODE = "auto"
+# PAGEFILE_GUARD_GB: while a scene is generated in the low or cpu profile, stop it (COMFY.interrupt, a clear message)
+# when the page file grew by more than this many GB for 3 seconds in a row (plan P7: that growth is the SSD written).
+# 0 = no guard.
+try:
+    PAGEFILE_GUARD_GB = float(os.environ.get("PAGEFILE_GUARD_GB", "1.0") or 0)
+except ValueError:
+    PAGEFILE_GUARD_GB = 1.0
+# DATA_DIR's io folder: the per-second CSV of every generation (app/diskio.py; data/io/YYYYMMDD.csv)
+IO_DIR = Path(os.environ.get("IO_DIR", str(ROOT / "data" / "io")))
 # ENGINE=remote: the worker runs on another machine (cloud/worker_server.py on a RunPod pod); the studio sends it the
 # graphs and their input files and takes the results back. Everything else (writer, montage, RTX, RIFE) stays here.
 ENGINE = os.environ.get("ENGINE", "local")
