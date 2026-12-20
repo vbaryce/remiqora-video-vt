@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
 
-from . import config, diskio, memory, timings
+from . import config, timings
 from .engine import graphs
 from .engine.comfy import COMFY, EngineError, Interrupted, output_files
 from .engine.errors import OutOfMemory
@@ -111,12 +111,6 @@ def current() -> Optional[Job]:
     return JOBS.get(_current["id"]) if _current["id"] else None
 
 
-async def _stop_worker() -> None:
-    """The local worker down; the conditionings it kept in its RAM (h3nodes.STORE) go with it."""
-    await COMFY.stop()
-    KEPT.clear()
-
-
 async def comfy_loras(job: Job, items: list[dict]) -> list[tuple[str, float]]:
     """(name as ComfyUI lists it, strength). A LoRA folder ComfyUI doesn't know yet (LORA_DIRS changed, a new
     sub-folder) costs one restart of ComfyUI: it reads our paths yaml only at start."""
@@ -133,7 +127,7 @@ async def comfy_loras(job: Job, items: list[dict]) -> list[tuple[str, float]]:
     known = set(await COMFY.lora_names())
     if any(i.comfy_name not in known for i, _ in want) and COMFY.pid:
         job.phase = "starting"
-        await _stop_worker()
+        await COMFY.stop()
         await COMFY.ensure()
         known = set(await COMFY.lora_names())
     missing = [i.name for i, _ in want if i.comfy_name not in known]
@@ -174,7 +168,7 @@ async def worker_for(job: Job, model: str) -> None:
             getattr(COMFY, "attention", config.COMFY_ATTENTION) != config.COMFY_ATTENTION or \
             getattr(COMFY, "memory", None) != memory.signature():
         job.phase = "starting"   # a weights folder appeared, the attention switch or the memory profile changed: a new process
-        await _stop_worker()
+        await COMFY.stop()
         await COMFY.ensure()
     # plan P4: proactive restart of the local worker before a generation:
     # - a cold worker (no model in memory: after free(), the pause, the encoder pass ahead) that still holds RAM or video
@@ -186,13 +180,13 @@ async def worker_for(job: Job, model: str) -> None:
         if not getattr(COMFY, "warm", False):
             if _stale_reason(prof):
                 job.phase = "starting"
-                await _stop_worker()
+                await COMFY.stop()
                 await COMFY.ensure()
         elif (getattr(COMFY, "model", "h3") == model and prof.get("offload") != "high"
               and not getattr(COMFY, "reclaimed", False) and memory.vram_low(sysinfo.vram(force=True))):
             job.phase = "starting"
             await COMFY.free()
-            await _stop_worker()
+            await COMFY.stop()
             await COMFY.ensure()
             COMFY.reclaimed = True
     if getattr(COMFY, "model", "h3") != model:
@@ -201,7 +195,7 @@ async def worker_for(job: Job, model: str) -> None:
             await COMFY.free()   # another model is in memory: out with it first
             if _stale_reason():
                 job.phase = "starting"   # what free() left still fills the RAM or the card: a fresh process instead
-                await _stop_worker()
+                await COMFY.stop()
                 await COMFY.ensure()
         COMFY.model = model
         COMFY.reclaimed = False
@@ -380,15 +374,11 @@ async def shoot(job: Job, prompt: str, width: int, height: int, length: int, see
         if node == "sample2":
             done_before["n"] = len(other_graphs.LTX_SIGMAS_1.split(",")) - 1
 
-    _io_box: dict = {"io": None}   # the generation's I/O watch (plan P7), once shoot has made it
-
     def on_progress(value: int, maximum: int, node: str) -> None:
         if node in samplers:
             swaps["sampled"] = True
             job.phase, job.step = "sampling", done_before["n"] + value
             job.steps = maximum if h3 or videomodels.family(card) == "wan5b" else card.steps
-            if _io_box["io"] is not None:
-                _io_box["io"].set_step(job.step)   # steps per second in the CSV (diskio.py)
 
     # the steps are known before the sampler reports any: the sampler's node is announced first, and 0 of 0 steps
     # made the video screen say NaN%
@@ -401,45 +391,19 @@ async def shoot(job: Job, prompt: str, width: int, height: int, length: int, see
     t0, cold = time.time(), not COMFY.warm
     job.phase = "loading"
     graph = scene_graph(card.id, prompt, width, height, length, seed, prefix, names, first_frame, ref_images, track, track_start, idv, last_frame, audio, audio_from)
+    if h3 and KEPT and (k := graphs.te_key(graph)) in KEPT:
+        graphs.use_kept(graph, k)   # its prompt was encoded ahead (encode_ahead): the TE isn't loaded for it
     peaks: dict = {"vram": None, "ram": None}
     stop_sampling = asyncio.Event()
     sampling = asyncio.create_task(timings.watch_peaks(peaks, stop_sampling,
                                                        (lambda: COMFY.stats_pid) if config.ENGINE == "local" else None))
-    # plan P7: one CSV line per second (diskio.IoWatch: bytes written by the worker, page file, RAM, VRAM, temperature,
-    # steps/s) and the page file guard: the page file growing for 3 seconds stops the shot instead of writing the SSD
-    local = config.ENGINE == "local"
-    prof = memory.profile()
-    io = diskio.IoWatch(pid=(lambda: COMFY.stats_pid) if local else None, extra={"job": job.id, "model": card.id})
-    _io_box["io"] = io
-    io.start()
-    guard = (diskio.PagefileGuard(config.PAGEFILE_GUARD_GB, samples=3)
-             if local and prof.get("offload") in ("low", "cpu") else None)
-    guard_stop = asyncio.Event()
-
-    async def _trip() -> None:
-        await COMFY.interrupt()
-
-    guard_task = (asyncio.create_task(diskio.watch_guard(io, guard, guard_stop, _trip))
-                  if guard is not None and guard.active else None)
     retries, oom_tried, died_tried = 0, False, False
     try:
-        # plan P7: one H3 scene (or a retake) whose prompt is encoded on the CPU gets the pass ahead too (the pass of
-        # encode_ahead for one scene): encoder -> conditioning -> unload -> UNET. Without it the 16 GB encoder and the
-        # 21 GB UNET would share the 32 GB of RAM and the overflow would go to the page file. Best effort.
-        if h3 and config.H3_TE_AHEAD and memory.text_encoder_device() == "cpu" and (\
-                (k := graphs.te_key(graph)) and k not in KEPT):
-            await _encode_scene_ahead(job, graph, k)
-        if h3 and KEPT and (k := graphs.te_key(graph)) in KEPT:
-            graphs.use_kept(graph, k)   # its prompt was encoded ahead (encode_ahead): the TE isn't loaded for it
         while True:
             try:
                 files = output_files(await COMFY.run(graph, on_node, on_progress))
                 break
             except Interrupted:
-                if guard is not None and guard.tripped:
-                    raise EngineError(i18n.L(
-                        f"Генерация остановлена: файл подкачки Windows вырос на {guard.growth_gb:g} ГБ подряд — это запись на SSD. Закройте другие программы, чтобы освободить ОЗУ (или включите WEIGHTS_MMAP=on). Подробности: data\\io.",
-                        f"Generation stopped: the Windows page file grew by {guard.growth_gb:g} GB in a row - that is a write on the SSD. Close other programs to free some RAM (or set WEIGHTS_MMAP=on). Details: data\\io.")) from None
                 raise
             except EngineError as e:
                 if _is_oom(str(e)):
@@ -453,18 +417,15 @@ async def shoot(job: Job, prompt: str, width: int, height: int, length: int, see
                         await COMFY.free()
                         if _stale_reason():
                             job.phase = "starting"
-                            await _stop_worker()
+                            await COMFY.stop()
                             await COMFY.ensure()
                         continue
                     # still out of memory after free() and a retry: the journal gets the failed scene, the caller a
                     # clear message (render.shoot_scene shoots a final scene again at draft quality)
-                    io_now = io.summary()
                     timings.log_scene({"t": int(time.time()), "ok": False, "job": job.id, "model": card.id,
                                        "q": quality, "w": width, "h": height, "frames": length, "loras": len(loras),
                                        "s": round(time.time() - t0, 2), "cold": cold, "mode": timings.scene_mode(),
                                        "vram": peaks["vram"], "ram": peaks["ram"], "retries": retries,
-                                       "written_mb": io_now.get("written_mb"), "pagefile_peak_gb": io_now.get("pagefile_peak_gb"),
-                                       "pagefile_growth_gb": io_now.get("pagefile_growth_gb"),
                                        "error": str(e).splitlines()[0][:200]})
                     raise _oom_error(card.id, quality) from e
                 # the local worker died (2026-11-04, four times in a night: an access violation in torch reading the
@@ -477,14 +438,6 @@ async def shoot(job: Job, prompt: str, width: int, height: int, length: int, see
                 job.phase = "starting"
                 continue
     finally:
-        guard_stop.set()
-        if guard_task is not None:
-            try:
-                await guard_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        _io_box["io"] = None
-        io_sum = io.stop()   # the last line, the CSV flushed, the summary of the shot (plan P7)
         stop_sampling.set()
         try:
             await sampling
@@ -496,8 +449,7 @@ async def shoot(job: Job, prompt: str, width: int, height: int, length: int, see
     COMFY.warm = True
     timings.record(videomodels.timing_key(card, quality, bool(ref_images) and h3), width, height, length, len(loras),
                    time.time() - t0, cold, job_id=job.id, model=card.id, vram=peaks["vram"], ram=peaks["ram"],
-                   retries=retries, written_mb=io_sum.get("written_mb"),
-                   pagefile_peak_gb=io_sum.get("pagefile_peak_gb"), pagefile_growth_gb=io_sum.get("pagefile_growth_gb"))
+                   retries=retries)
     return mp4, next((f for f in files if f.endswith(".png")), None)
 
 
@@ -556,34 +508,6 @@ _AHEAD = {"n": 0}   # text-encoder passes ahead running now (jobs.encode_ahead):
 def encoding_ahead() -> bool:
     """A text-encoder pass ahead is running (llm.session keeps the GPU worker free of the writer then)."""
     return _AHEAD["n"] > 0
-
-
-async def _encode_scene_ahead(job: Job, graph: dict, key: str) -> bool:
-    """Plan P7: the text-encoder pass for ONE H3 scene before its own graph runs (a single Lab scene, a retake, a run's
-    scene encode_ahead didn't cover): graphs.text_part of its graph plus a RemiqoraUnload, so the encoder is out of
-    the RAM before the UNET loads; then the scene takes its kept conditioning (graphs.use_kept). Best effort: an error
-    here is logged and the scene encodes its prompt itself, as before. -> True when the conditioning is kept."""
-    if not key:
-        return False
-    g = ahead_graph([graph], [key])
-    if not any(n.get("class_type") == "RemiqoraUnload" for n in g.values()):
-        return False
-    job.phase, job.step = "encoding", 0
-    t0 = time.time()
-    _AHEAD["n"] += 1   # the writer keeps out of the RAM while the encoder pass runs (memory.writer_parallel)
-    try:
-        await COMFY.run(g, lambda node: None, lambda value, maximum, node: None, generation=False)
-    except Interrupted:
-        raise
-    except Exception as e:  # noqa: BLE001 - the scene encodes its own prompt then, as without this pass
-        console.trace(f"job {job.id} te pass: {e}")
-        return False
-    finally:
-        _AHEAD["n"] -= 1
-    COMFY.warm = False   # RemiqoraUnload unloaded the text encoder: no model is in the worker now
-    KEPT.add(key)
-    job.progress.setdefault("te_ahead", []).append({"scenes": 1, "seconds": round(time.time() - t0, 1)})
-    return True
 
 
 async def _run_scene(job: Job) -> None:

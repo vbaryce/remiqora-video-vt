@@ -128,8 +128,7 @@ def vram_holders(pids: dict[str, Optional[int]], used_gb: Optional[float]) -> li
 
 
 def process_ram(pid: Optional[int]) -> Optional[float]:
-    """Private memory (commit) of one process in GB: the RAM the process really holds. The working set is not used:
-    it counts the clean file-backed pages of the read-only mapped weights (plan P7), which Windows drops for free."""
+    """Private memory of one process in GB (the engine: its weights live there)."""
     if sys.platform != "win32" or not pid:
         return None
     k32 = ctypes.windll.kernel32
@@ -142,6 +141,6 @@ def process_ram(pid: Optional[int]) -> Optional[float]:
         pm.cb = ctypes.sizeof(pm)
         if not ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(handle), ctypes.byref(pm), pm.cb):
             return None
-        return round(pm.PrivateUsage / GB, 1)
+        return round(max(pm.PrivateUsage, pm.WorkingSetSize) / GB, 1)
     finally:
         k32.CloseHandle(ctypes.c_void_p(handle))

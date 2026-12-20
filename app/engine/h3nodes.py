@@ -73,9 +73,8 @@ class RemiqoraKeep:
 
 class RemiqoraUnload:
     """An output node after the last RemiqoraKeep of the pass ahead (jobs.ahead_graph): unloads every model from the
-    video memory and the RAM - the text encoder of the pass ahead (on the CPU in the low and cpu profiles too) - and keeps
-    STORE (the worker's own free keeps it too since plan P3). The UNET of the scenes loads next with the card free for it
-    (plan P2)."""
+    video memory and the RAM - the text encoder of the pass ahead - and keeps STORE (the worker's own free keeps it
+    too since plan P3). The UNET of the scenes loads next with the card free for it (plan P2)."""
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"conditioning": ("CONDITIONING",)}}
@@ -93,13 +92,6 @@ class RemiqoraUnload:
         import gc
         import comfy.model_management as mm
         mm.unload_all_models()
-        # The core's unload_all_models() walks the GPU devices only (get_all_torch_devices): the text encoder on the CPU
-        # (low and cpu profiles) stayed loaded, 14.6 GB of its mapped pages resident beside the 21 GB UNET - measured
-        # 2026-12-20: Windows paged out dirty pages at the first sampling step (+1.1 GB page file). Free the CPU models here.
-        try:
-            mm.free_memory(1e30, torch.device("cpu"))
-        except Exception:  # noqa: BLE001 - keep the unload going; the log line below shows what is left
-            pass
         gc.collect()
         mm.soft_empty_cache()
         try:

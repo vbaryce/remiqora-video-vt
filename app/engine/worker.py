@@ -11,7 +11,6 @@ import asyncio
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -166,21 +165,13 @@ class Worker:
             settings = {"input": str(config.COMFY_INPUT), "output": str(config.COMFY_OUTPUT), "folders": self.folders,
                         "attention": config.COMFY_ATTENTION,
                         "memory": {"offload": mem["offload"], "reserve_gb": mem["reserve_vram_gb"], "ram_gb": mem["ram_gb"],
-                                   "vram_gb": mem["vram_gb"], "budget_gb": mem["vram_budget_gb"],
-                                   "ro_mmap": bool(mem.get("ro_mmap"))},
+                                   "vram_gb": mem["vram_gb"], "budget_gb": mem["vram_budget_gb"]},
                         "args": [*(["--use-ck-attention"] if config.COMFY_ATTENTION == "ck" else []), *memory.worker_args(mem),
                                  *config.COMFY_ARGS]}
             sfile = config.DATA_DIR / "h3worker.json"
             sfile.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
             log = open(config.WORKER_LOG, "w", encoding="utf-8", errors="replace")
             env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
-            if sys.platform == "win32":
-                # plan P7: torch's CPU memory comes from mimalloc (inside c10.dll): by default it keeps the freed pages
-                # committed (measured: 9.4 GB held after the text-encoder pass and the VAE load, then paged out to the
-                # page file). purge_delay 0 + decommits: every freed block goes straight back to Windows (commit 7.15
-                # -> 1.33 GB in the test). The user's environment wins (setdefault).
-                env.setdefault("MIMALLOC_PURGE_DELAY", "0")
-                env.setdefault("MIMALLOC_PURGE_DECOMMITS", "1")
             on_status(i18n.L("Запускаю H3…", "Starting H3…"))
             self.started_at, self.warm = None, False
             self.proc = subprocess.Popen([str(config.COMFY_PYTHON), "-s", str(SCRIPT), str(sfile)],

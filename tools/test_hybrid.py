@@ -59,37 +59,6 @@ try:
 finally:
     config.OFFLOAD_MODE, config.TEXT_ENCODER_DEVICE = real_offload, real_te
 
-print("plan P7: read-only weights mmap and tiled decode")
-ok(LOW["ro_mmap"] is True and CPU["ro_mmap"] is True and HIGH["ro_mmap"] is False,
-   "ro_mmap: on in low and cpu, off in high (as before)")
-ok(LOW["tiled_decode"] is True and CPU["tiled_decode"] is True and HIGH["tiled_decode"] is False,
-   "tiled_decode: on in low and cpu, off in high")
-real_ro, real_tiled = config.WEIGHTS_MMAP, config.TILED_DECODE
-try:
-    config.WEIGHTS_MMAP = "off"
-    ok(memory.resolve(vram_gb=8.0, ram_gb=32.0, offload="low")["ro_mmap"] is False, "WEIGHTS_MMAP=off turns the mmap loader off")
-    config.WEIGHTS_MMAP = "on"
-    ok(memory.resolve(vram_gb=16.0, ram_gb=62.0, offload="high")["ro_mmap"] is True, "WEIGHTS_MMAP=on in the high profile too")
-    config.WEIGHTS_MMAP = "auto"
-    config.TILED_DECODE = "off"
-    ok(memory.resolve(vram_gb=8.0, ram_gb=32.0, offload="low")["tiled_decode"] is False, "TILED_DECODE=off: plain VAEDecode")
-    config.TILED_DECODE = "on"
-    ok(memory.resolve(vram_gb=16.0, ram_gb=62.0, offload="high")["tiled_decode"] is True, "TILED_DECODE=on in the high profile too")
-    config.TILED_DECODE = "auto"
-    config.OFFLOAD_MODE = "low"
-    h3g = graphs.scene("a", 960, 544, 124, 1, "x")
-    ok(h3g[graphs.DECODE]["class_type"] == "VAEDecodeTiled" and h3g[graphs.DECODE]["inputs"]["tile_size"] == 512
-       and h3g[graphs.ADECODE]["class_type"] == "VAEDecodeAudio",
-       "H3 graph in low: VAEDecodeTiled for the video (tile_size 512), the audio decode unchanged")
-    wg = other_graphs.wan("a", 832, 480, 81, 1, "x")
-    ok(wg["decode"]["class_type"] == "VAEDecodeTiled" and wg["decode"]["inputs"]["overlap"] == 64, "WAN graph in low: VAEDecodeTiled")
-    config.OFFLOAD_MODE = "high"
-    h3h = graphs.scene("a", 960, 544, 124, 1, "x")
-    ok(h3h[graphs.DECODE]["class_type"] == "VAEDecode" and other_graphs.wan("a", 832, 480, 81, 1, "x")["decode"]["class_type"] == "VAEDecode",
-       "high: plain VAEDecode, as before")
-finally:
-    config.WEIGHTS_MMAP, config.TILED_DECODE, config.OFFLOAD_MODE = real_ro, real_tiled, real_offload
-
 print("the release after the pass ahead")
 g1 = graphs.scene("a woman under a street lamp", 960, 544, 124, 1, "x")
 g2 = graphs.scene("a man on a rainy bridge", 960, 544, 124, 2, "x")
@@ -118,15 +87,13 @@ print("the load guard's numbers")
 V8 = {"used": 1.0, "total": 8.0}
 C32_ENOUGH = {"limit": 64.0, "avail": 50.0, "used": 14.0, "pagefile": 32.0}
 C32_SHORT = {"limit": 64.0, "avail": 30.0, "used": 34.0, "pagefile": 32.0}
-C32_TIGHT = {"limit": 64.0, "avail": 20.0, "used": 44.0, "pagefile": 32.0}   # low with ro_mmap needs 23.6 GB
 c = memory.load_check(21.0, LOW, V8, C32_ENOUGH)
-ok(c["ok"] and c["vram_need_gb"] == 1.5 and c["commit_need_gb"] == 23.6,
-   "8 GB / 32 GB, H3 21 GB: 1.5 GB free VRAM and 23.6 GB commit (plan P7: read-only mmap + assign, no 2x, no copy)")
-c = memory.load_check(21.0, LOW, V8, C32_TIGHT)
-ok(not c["ok"] and c["problems"] == ["commit"], "20 GB commit free: refused (commit), not a crash")
+ok(c["ok"] and c["vram_need_gb"] == 1.5 and c["commit_need_gb"] == 44.6, "8 GB / 32 GB, H3 21 GB: needs 1.5 GB free VRAM and 44.6 GB commit")
+c = memory.load_check(21.0, LOW, V8, C32_SHORT)
+ok(not c["ok"] and c["problems"] == ["commit"], "30 GB commit free: refused (commit), not a crash")
 c = memory.load_check(21.0, LOW, {"used": 7.0, "total": 8.0}, C32_ENOUGH)
 ok(not c["ok"] and c["problems"] == ["vram"], "1 GB free of an 8 GB card in low: refused (vram)")
-c = memory.load_check(21.0, LOW, {"used": 7.0, "total": 8.0}, C32_TIGHT)
+c = memory.load_check(21.0, LOW, {"used": 7.0, "total": 8.0}, C32_SHORT)
 ok(c["problems"] == ["vram", "commit"], "both short: both problems named")
 c = memory.load_check(21.0, HIGH, {"used": 3.0, "total": 16.0}, {"limit": 64.0, "avail": 50.0})
 ok(c["ok"] and c["vram_need_gb"] == 8.0, "16 GB high, H3 21 GB: 8 GB free VRAM is enough (min(21, half of 16))")
@@ -149,13 +116,13 @@ try:
     COMFY.warm = False
     job = jobs.Job(id="guard", params={})
     sysinfo.vram = lambda force=False: {"used": 1.0, "total": 8.0}
-    sysinfo.commit = lambda: C32_TIGHT
+    sysinfo.commit = lambda: C32_SHORT
     try:
         asyncio.run(jobs._guard_load(job, "h3"))
         ok(False, "short commit: the guard refuses")
     except EngineError as e:
-        ok("23.6" in str(e) and "20" in str(e) and ("page file" in str(e) or "файл подкачки" in str(e)),
-           "short commit: a clear message (23.6 GB needed, 20 GB free, page file hint)")
+        ok("44.6" in str(e) and "30" in str(e) and ("page file" in str(e) or "файл подкачки" in str(e)),
+           "short commit: a clear message (44.6 GB needed, 30 GB free, page file hint)")
     sysinfo.vram = lambda force=False: {"used": 7.5, "total": 8.0}
     sysinfo.commit = lambda: C32_ENOUGH
     try:
@@ -178,7 +145,7 @@ try:
     try:
         COMFY.warm = True
         sysinfo.vram = lambda force=False: {"used": 1.0, "total": 8.0}
-        sysinfo.commit = lambda: C32_TIGHT
+        sysinfo.commit = lambda: C32_SHORT
         asyncio.run(jobs._guard_load(job, "h3"))
         ok(calls == ["free"], "a warm worker is asked to free() first, then the load goes on")
     finally:

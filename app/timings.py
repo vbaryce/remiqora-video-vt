@@ -129,26 +129,17 @@ async def watch_peaks(peaks: dict, stop: asyncio.Event, pid=None, every: Optiona
 
 def record(quality: str, width: int, height: int, length: int, loras: int, seconds: float, cold: bool, *,
            job_id: str = "", model: str = "", vram: Optional[float] = None, ram: Optional[float] = None,
-           retries: int = 0, written_mb: Optional[float] = None, pagefile_peak_gb: Optional[float] = None,
-           pagefile_growth_gb: Optional[float] = None) -> None:
+           retries: int = 0) -> None:
     """A fresh shot: the estimate's record (timings.json) and its line in the scene journal (scene_log.jsonl:
-    seconds, peaks of the video memory and the worker's RAM, memory profile, cold or warm, retries; plan P7: the MB
-    the worker wrote, the page file's peak and its growth during the shot - app/diskio.py)."""
+    seconds, peaks of the video memory and the worker's RAM, memory profile, cold or warm, retries)."""
     with _lock:
         rows = _load()
         rows.append({"q": quality, "px": width * height, "frames": length, "loras": loras, "s": round(seconds, 1),
                      "cold": cold, "e": engine_key(), "t": int(time.time())})
         FILE.write_text(json.dumps(rows[-KEEP:], indent=0), encoding="utf-8")
-    row = {"t": int(time.time()), "ok": True, "job": job_id, "model": model or quality, "q": quality, "w": width,
-           "h": height, "frames": length, "loras": loras, "s": round(seconds, 2), "cold": cold,
-           "mode": scene_mode(), "vram": vram, "ram": ram, "retries": retries, "e": engine_key()}
-    if written_mb is not None:
-        row["written_mb"] = written_mb
-    if pagefile_peak_gb is not None:
-        row["pagefile_peak_gb"] = pagefile_peak_gb
-    if pagefile_growth_gb is not None:
-        row["pagefile_growth_gb"] = pagefile_growth_gb
-    log_scene(row)
+    log_scene({"t": int(time.time()), "ok": True, "job": job_id, "model": model or quality, "q": quality, "w": width,
+               "h": height, "frames": length, "loras": loras, "s": round(seconds, 2), "cold": cold,
+               "mode": scene_mode(), "vram": vram, "ram": ram, "retries": retries, "e": engine_key()})
 
 
 def _rate(rows: list[dict]) -> float:

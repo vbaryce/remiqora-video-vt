@@ -40,12 +40,9 @@ with an NVIDIA GPU. Read it before you change code.
 ## Step 1: install on the Windows PC
 
 Requirements: Windows 11, NVIDIA RTX driver 580 or newer, ~250 GB free disk for all model
-sets, Python 3.13, Node.js 22.12+, Git, FFmpeg (the setup scripts install what is
-missing with winget). Page file: with plan P7 (read-only weights mmap + assign, on in
-`low` and `cpu`) a small, system-managed page file is enough; **24–32 GB** are still needed
-for the `high` profile and for `WEIGHTS_MMAP=off` (a 21 GB model asks Windows for 2× its
-size of commit at the first open). Never change the page file from the app: Windows →
-System → Advanced → Performance → Virtual memory belongs to the PC's owner.
+sets, a page file of **24–32 GB** (Windows → System → Advanced → Performance → Virtual
+memory), Python 3.13, Node.js 22.12+, Git, FFmpeg (the setup scripts install what is
+missing with winget).
 
 1. Clone the repo:
 
@@ -102,7 +99,6 @@ Run these first. The expected result is `all ok` or `failed: 0` for every script
 .venv\Scripts\python.exe tools\test_memory.py
 .venv\Scripts\python.exe tools\test_hybrid.py
 .venv\Scripts\python.exe tools\test_p2llm.py
-.venv\Scripts\python.exe tools\test_diskio.py
 .venv\Scripts\python.exe tools\test_pipeline.py
 .venv\Scripts\python.exe tools\test_p4.py
 .venv\Scripts\python.exe tools\test_p5.py
@@ -173,35 +169,14 @@ by git). Check each item and tick it in `CHECKLIST.md`:
    ```
 
    Targets on 8 GB in the `low` profile: peak VRAM ≤ 7.5 GB, worker RAM under its restart
-   share, commit above the reserve. Plan P7 targets: `worker wrote ≤ video + 128 MB`
-   (the video and the logs), `page file in use: growth ≤ 0.5 GB`, and a GPU temperature
-   below the card's limit (the low profile loads more weights from RAM/disk, so compare
-   seconds per scene before/after: slower is allowed but must be reported).
-   `bench_memory.py` writes `data\bench_memory.json`, `data\bench_memory.csv` (one line
-   per second: bytes written, page file, RAM, VRAM, temperature) and exits 0 when the scene
-   ran, 1 when it failed, 2 when it cannot run here. Compare its numbers with the rows in
-   `data\scene_log.jsonl` (`written_mb`, `pagefile_peak_gb`, `pagefile_growth_gb`),
-   `data\io\YYYYMMDD.csv` and write the results (before / after) in `CHECKLIST.md`.
+   share, commit above the reserve. `bench_memory.py` writes `data\bench_memory.json` and
+   exits 0 when the scene ran, 1 when it failed, 2 when it cannot run here. Compare its
+   numbers with the rows in `data\scene_log.jsonl` and write the results in `CHECKLIST.md`.
 9. **`high` profile non-regression.** On a 16 GB / 62 GB PC (or with
    `OFFLOAD_MODE=high` on the 16 GB card), run one scene and `test_pauses.py`,
    `test_pipeline.py`: behaviour must be the same as before these changes.
 10. **Memory panel in the header.** Commit / page-file line, VRAM and RAM must update during
     a shoot, and the pause section must show its idle text correctly.
-11. **Plan P7 on the 8 GB / 32 GB PC (page file / SSD wear).** In `low` (the default
-    there): one H3 scene (draft, 5 s) must give `data\io\YYYYMMDD.csv` with `written_bytes`
-    ending near the mp4 size + logs (a few MB, not gigabytes), `pagefile_used_gb` flat
-    during the whole scene, and the same picture as before. The worker log
-    (`data\h3worker.log`) must say `memory profile low ... weights mmap read-only + assign`
-    and must not show `ro mmap: ... ComfyUI's loader`. A single scene and a retake must
-    work without the encoder and the UNET sharing the RAM (the log loads CLIP, then
-    RemiqoraUnload, then the UNET). Measured on the owner's PC (2026-12-20, RTX 3070 8 GB /
-    32 GB): page file flat at 4.85 GB during the 8 sampling steps, +0.5 GB once at the VAE
-    decode, worker wrote 4.8 MB. Stop a scene with «Остановить» during the load: no
-    window remains with the guard's message. If any model fails or gives a visibly
-    different picture with the read-only loader, retry with `WEIGHTS_MMAP=off` in `.env`,
-    note which model, and report it. If tile seams appear at the decode, retry with
-    `TILED_DECODE=off`. Only after the scene is flat on the page file should the owner try
-    a smaller page file (Windows settings, their own decision; the app never touches it).
 
 ## Step 4: UI checks (not seen in the cloud)
 

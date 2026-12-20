@@ -58,12 +58,10 @@ const detectedText = computed(() => {
   if (d.commit) parts.push(`${t('settings.memoryCommit')}: ${fmtGb(d.commit.limit)} (${t('settings.memoryPagefile')} ${fmtGb(d.commit.pagefile)})`)
   return parts.join(' · ')
 })
-// Windows: with the old loader a 21 GB model asks for twice its size of commit at the first open (h3worker.py). Plan P7:
-// in low and cpu the weights are mapped read-only and assigned (ro_mmap): no copy, no 2x, so the warning stays only for
-// the old loader (WEIGHTS_MMAP=off)
+// Windows: a 21 GB model asks for twice its size of commit at the first open (h3worker.py); low/cpu profiles stream it
 const pagefileLow = computed(() => {
   const m = mem.value, c = m?.detected?.commit
-  return !!(m && c && m.profile.offload !== 'high' && !m.profile.ro_mmap && c.pagefile < 24)
+  return !!(m && c && m.profile.offload !== 'high' && c.pagefile < 24)
 })
 // 0 = no pause; otherwise «45 s», «1 min 30 s», «20 min»
 function fmtPause(s: number) {

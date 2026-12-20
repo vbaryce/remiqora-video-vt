@@ -42,10 +42,7 @@ ok(EIGHT["vram_budget_gb"] == 8.0 and EIGHT["reserve_vram_gb"] == 1.0, "budget 8
 ok(EIGHT["writer_device"] == "cpu" and EIGHT["writer_ngl"] == 0, "the writer runs in the 32 GB of RAM (-ngl 0)")
 ok(EIGHT["worker_ram_share"] == 0.35, "the worker may hold 35 % of the RAM after free() before it is restarted")
 ok(EIGHT["ram_gb"] == 32.0 and EIGHT["vram_gb"] == 8.0, "the profile keeps what was detected")
-ok(args_of(EIGHT) == ["--disable-dynamic-vram", "--lowvram", "--disable-pinned-memory", "--reserve-vram", "1"],
-   "low: --lowvram, --disable-pinned-memory (plan P7) and --reserve-vram 1")
-ok(EIGHT["ro_mmap"] and EIGHT["tiled_decode"] and not SIXTEEN["ro_mmap"] and not SIXTEEN["tiled_decode"],
-   "plan P7: read-only weights mmap and tiled decode in low/cpu, off in high")
+ok(args_of(EIGHT) == ["--disable-dynamic-vram", "--lowvram", "--reserve-vram", "1"], "low: --lowvram and --reserve-vram 1")
 
 print("the studio's 16 GB / 62 GB target")
 ok(SIXTEEN["offload"] == "high", "auto with 16 GB keeps the high profile (as before)")
@@ -65,8 +62,7 @@ ok(NOCARD["offload"] == "high" and NOCARD["vram_budget_gb"] is None and NOCARD["
 ok(NOCARD["writer_device"] == "gpu" and NOCARD["worker_ram_share"] == 0.5, "no RAM/card figures: the old half, gpu writer")
 SMALL = memory.resolve(vram_gb=4.0, ram_gb=32.0, offload="auto", budget=0, writer="auto")
 ok(SMALL["offload"] == "cpu" and SMALL["writer_device"] == "cpu", "4 GB: cpu profile and a CPU writer")
-ok(args_of(SMALL) == ["--disable-dynamic-vram", "--novram", "--disable-pinned-memory", "--reserve-vram", "1"],
-   "cpu: --novram, --disable-pinned-memory and --reserve-vram 1")
+ok(args_of(SMALL) == ["--disable-dynamic-vram", "--novram", "--reserve-vram", "1"], "cpu: --novram and --reserve-vram 1")
 
 print("explicit settings")
 ok(memory.resolve(vram_gb=8.0, ram_gb=32.0, offload="high", budget=0, writer="auto")["writer_device"] == "gpu",
@@ -88,12 +84,10 @@ ok(not memory.writer_device_ok("metal") and not memory.writer_device_ok("split:1
 print("the worker's options")
 ok(args_of(EIGHT, supported={"--reserve-vram"}) == ["--reserve-vram", "1"], "options the core doesn't know are not passed")
 ok(args_of(EIGHT, supported=set()) == [], "a core whose cli_args.py can't be read starts as before")
-ok(args_of(EIGHT, user=["--reserve-vram", "1.5"]) == ["--disable-dynamic-vram", "--lowvram", "--disable-pinned-memory"],
-   "COMFY_ARGS --reserve-vram wins")
-ok(args_of(EIGHT, user=["--highvram"]) == ["--disable-dynamic-vram", "--disable-pinned-memory", "--reserve-vram", "1"],
+ok(args_of(EIGHT, user=["--reserve-vram", "1.5"]) == ["--disable-dynamic-vram", "--lowvram"], "COMFY_ARGS --reserve-vram wins")
+ok(args_of(EIGHT, user=["--highvram"]) == ["--disable-dynamic-vram", "--reserve-vram", "1"],
    "COMFY_ARGS --highvram: no --lowvram beside it (mutually exclusive)")
-ok(args_of(EIGHT, user=["--disable-dynamic-vram", "--lowvram", "--disable-pinned-memory"]) == ["--reserve-vram", "1"],
-   "no option is passed twice")
+ok(args_of(EIGHT, user=["--disable-dynamic-vram", "--lowvram"]) == ["--reserve-vram", "1"], "no option is passed twice")
 ok(args_of(SMALL, supported={"--disable-dynamic-vram", "--cpu", "--reserve-vram"}) == ["--disable-dynamic-vram", "--cpu", "--reserve-vram", "1"],
    "cpu mode falls back to --cpu when the core has no --novram")
 

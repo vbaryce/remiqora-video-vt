@@ -164,7 +164,6 @@ async def _unload() -> None:
     if bloated or jobs._stale_reason():   # RAM left or video memory still held after free() (plan P1/P4): a fresh process
         try:
             await COMFY.stop()   # a fresh process after the pause; ensure() starts it again at the next generation
-            jobs.KEPT.clear()    # a new process has no kept conditioning (h3nodes.STORE) for the keys of the old one
         except Exception as e:  # noqa: BLE001
             console.trace(f"pause: worker stop failed: {e}")
 

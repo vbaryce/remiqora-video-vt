@@ -32,8 +32,6 @@ IMG_COMPRESSION = 18   # LTXVPreprocess: the start frame a little like a video f
 # VAEDecodeTiled: each version's tiles as its templates decode
 LTX25_TILES = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 16}
 LTX23_TILES = {"tile_size": 768, "overlap": 64, "temporal_size": 4096, "temporal_overlap": 4}
-# plan P7: WAN decoded in tiles too in the low and cpu profiles (graphs.decode_node, memory.tiled_decode)
-WAN_TILES = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 16}
 
 # the nodes whose progress is the sampling (jobs.py shows their steps); the rest map to phases by their id
 SAMPLERS = ("sample", "sample1", "sample2")
@@ -98,7 +96,7 @@ def wan(prompt: str, width: int, height: int, length: int, seed: int, prefix: st
                                                        "cfg": 1.0 if fast else WAN_CFG,
                                                        "sampler_name": "uni_pc", "scheduler": "simple", "positive": ["pos", 0],
                                                        "negative": ["neg", 0], "latent_image": ["latent", 0], "denoise": 1.0}}
-    g["decode"] = graphs.decode_node(["sample", 0], ["vae", 0], WAN_TILES)
+    g["decode"] = {"class_type": "VAEDecode", "inputs": {"samples": ["sample", 0], "vae": ["vae", 0]}}
     tail(g, prefix, ["decode", 0], None)
     return g
 

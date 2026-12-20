@@ -63,11 +63,6 @@ GOOD = {"9": {"gifs": [{"filename": "a.mp4", "subfolder": "", "type": "output"},
                         {"filename": "a.png", "subfolder": "", "type": "output"}]}}
 
 
-def is_pass(g) -> bool:
-    """Plan P7: the text-encoder pass of one scene (jobs._encode_scene_ahead: graphs.text_part + RemiqoraUnload)."""
-    return any(v.get("class_type") == "RemiqoraUnload" for v in g.values())
-
-
 def journal(limit: int = 20) -> list[dict]:
     return timings.scenes(limit)
 
@@ -145,7 +140,7 @@ try:
         return []
 
     async def good_run(graph, on_node, on_progress):
-        return {} if is_pass(graph) else GOOD
+        return GOOD
 
     async def fake_watch(peaks, stop, pid=None, every=None):
         peaks["vram"], peaks["ram"] = 6.4, 21.5
@@ -153,7 +148,7 @@ try:
 
     job = jobs.Job(id="j1", kind="scene", params={})
     try:
-        with patched(config, ENGINE="local", IO_DIR=TMP / "io"), patched(memory, profile=lambda: LOW), \
+        with patched(config, ENGINE="local"), patched(memory, profile=lambda: LOW), \
                 patched(sysinfo, ram=lambda: None, process_ram=lambda pid: None, vram=lambda force=False: None,
                         gpu_processes=lambda: {}), \
                 patched(COMFY.local, proc=Proc(), work_pid=123, warm=False, model="h3", reclaimed=False, run=good_run,
@@ -185,23 +180,19 @@ try:
             calls["ensure"] += 1
 
         async def oom_once(graph, on_node, on_progress):
-            if is_pass(graph):
-                return {}
             calls["run"] += 1
             if calls["run"] == 1:
                 raise EngineError("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB")
             return GOOD
 
         async def always_oom(graph, on_node, on_progress):
-            if is_pass(graph):
-                return {}
             calls["run"] += 1
             raise EngineError("Allocation on device 0 would exceed allowed memory")
 
         clean_sys = dict(ram=lambda: None, process_ram=lambda pid: None, vram=lambda force=False: None,
                          gpu_processes=lambda: {})
         counters()
-        with patched(config, ENGINE="local", IO_DIR=TMP / "io"), patched(memory, profile=lambda: LOW), patched(sysinfo, **clean_sys), \
+        with patched(config, ENGINE="local"), patched(memory, profile=lambda: LOW), patched(sysinfo, **clean_sys), \
                 patched(COMFY.local, proc=Proc(), work_pid=123, warm=False, model="h3", reclaimed=False,
                         run=oom_once, free=fake_free, stop=fake_stop, ensure=fake_ensure), \
                 patched(jobs, engine=no_engine), patched(timings, watch_peaks=fake_watch):
@@ -212,7 +203,7 @@ try:
                "the successful retry is journaled with one retry")
 
         counters()
-        with patched(config, ENGINE="local", IO_DIR=TMP / "io"), patched(memory, profile=lambda: LOW), patched(sysinfo, **clean_sys), \
+        with patched(config, ENGINE="local"), patched(memory, profile=lambda: LOW), patched(sysinfo, **clean_sys), \
                 patched(COMFY.local, proc=Proc(), work_pid=123, warm=False, model="h3", reclaimed=False,
                         run=always_oom, free=fake_free, stop=fake_stop, ensure=fake_ensure), \
                 patched(jobs, engine=no_engine), patched(timings, watch_peaks=fake_watch):
@@ -232,7 +223,7 @@ try:
                and row.get("q") == "final", "the failed final scene is journaled (ok false, error, retries)")
 
         counters()
-        with patched(config, ENGINE="local", IO_DIR=TMP / "io"), patched(memory, profile=lambda: LOW), \
+        with patched(config, ENGINE="local"), patched(memory, profile=lambda: LOW), \
                 patched(sysinfo, ram=lambda: {"total": 32.0, "used": 2.0}, process_ram=lambda pid: 20.0,
                         vram=lambda force=False: None, gpu_processes=lambda: {}), \
                 patched(COMFY.local, proc=Proc(), work_pid=123, warm=False, model="h3", reclaimed=False,
@@ -359,7 +350,7 @@ try:
                     setattr(COMFY.local, nm, val)
                 COMFY.local.proc, COMFY.local.work_pid = Proc(), 123
                 COMFY.local.reclaimed = False
-                with patched(config, ENGINE="local", IO_DIR=TMP / "io"), patched(memory, profile=lambda: LOW), \
+                with patched(config, ENGINE="local"), patched(memory, profile=lambda: LOW), \
                         patched(sysinfo, ram=lambda: rams["r"], process_ram=lambda pid: prams["v"],
                                 vram=lambda force=False: vrams["v"], gpu_processes=lambda: gprocs["v"]):
                     COMFY.local.warm, COMFY.local.model = False, "h3"

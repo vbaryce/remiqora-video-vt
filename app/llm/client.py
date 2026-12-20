@@ -300,7 +300,7 @@ class LlamaServer:
         ngl = memory.profile()["writer_ngl"]   # plan P1: 99 on a 12 GB+ card, 0 (the 32 GB of RAM) in the low and cpu profiles
         ctx = memory.writer_ctx()              # plan P2: the CPU writer gets half the context (8192)
         cmd = [str(config.LLAMA_SERVER_BIN), "-m", str(m.path), "--host", "127.0.0.1", "--port", str(config.LLM_PORT),
-               "-c", str(ctx), "-ngl", str(ngl), *memory.writer_args(),   # CPU writer: -ctk/-ctv q8_0, -fa on, GGUF mapped read-only (no --no-mmap)
+               "-c", str(ctx), "-ngl", str(ngl), *memory.writer_args(),   # CPU writer: -ctk/-ctv q8_0, -fa on, without mmap
                "-np", "1",        # one slot: the whole context is this job's
                "--jinja",         # the model's chat template, so `enable_thinking: false` reaches it
                "--no-webui"]
