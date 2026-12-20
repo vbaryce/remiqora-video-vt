@@ -40,8 +40,9 @@ with an NVIDIA GPU. Read it before you change code.
 ## Step 1: install on the Windows PC
 
 Requirements: Windows 11, NVIDIA RTX driver 580 or newer, ~250 GB free disk for all model
-sets, a page file of **24–32 GB** (Windows → System → Advanced → Performance → Virtual
-memory), Python 3.13, Node.js 22.12+, Git, FFmpeg (the setup scripts install what is
+sets, a page file of **24–32 GB** (**64–70 GB** for MiniMax H3 at the final size on 32 GB
+of RAM, so RAM + page file reach about 100 GB) (Windows → System → Advanced → Performance →
+Virtual memory), Python 3.13, Node.js 22.12+, Git, FFmpeg (the setup scripts install what is
 missing with winget).
 
 1. Clone the repo:

@@ -429,7 +429,7 @@ Profiles: **Minimum** (the writer and LTX 2.3, ~51 GB, no Hugging Face token nee
 
 ![The installer: downloading the engine and the sets, with pause and resume](docs/screenshots/en/10-installer-download.png)
 
-**Download:** [Remiqora-Video-Setup-0.4.0.exe](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe) (v0.4.0, pre-release; SHA-256 sums on the [Releases](https://github.com/inikolax/remiqora-video/releases) page). That link is the upstream release. **This fork has no published release yet**: build the installer locally with the command below, or wait for a release on this fork.
+**Download:** [Remiqora-Video-Setup-0.4.3.exe](https://github.com/vbaryce/remiqora-video-vt/releases/download/v0.4.3/Remiqora-Video-Setup-0.4.3.exe) (v0.4.3 of this fork, for 8 GB VRAM / 32 GB RAM: memory profile, pauses; SHA-256 on the [Releases](https://github.com/vbaryce/remiqora-video-vt/releases) page). The upstream release is [v0.4.0](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe). You can also build the installer locally with the command below.
 
 `Remiqora-Video-Setup-<version>.exe` installs per user, without administrator rights. On the first start the wizard:
 
@@ -486,7 +486,7 @@ On a clean Windows 11 install, Smart App Control may switch itself on after a fe
 The studio still works on a 16 GB card and 62 GB of RAM as before; a smaller PC picks the other settings by itself:
 
 - **Memory profile** («Settings» → «General»): `auto` picks `cpu` under 6 GB of VRAM, `low` for 6–12 GB, `high` from 12 GB. `low` starts the engine with `--lowvram` (text encoders in the RAM, the model loaded in parts), keeps a margin of VRAM for the system and runs the writer on the CPU; `high` is the old behaviour. Keys: `OFFLOAD_MODE`, `WRITER_DEVICE`, `TEXT_ENCODER_DEVICE`, `VRAM_BUDGET_GB`.
-- **Page file and RAM**: a 21 GB model asks Windows for up to twice its size of commit; make the page file 24–32 GB. The setup checks the RAM and warns under 32 GB; «Settings» and the header panel show VRAM, RAM, commit and the page file.
+- **Page file and RAM**: a 21 GB model asks Windows for up to twice its size of commit; make the page file 24–32 GB (about 70 GB for MiniMax H3 at the final size on 32 GB of RAM, so RAM + page file reach about 100 GB). The setup checks the RAM and warns under 32 GB; «Settings» and the header panel show VRAM, RAM, commit and the page file.
 - **Writer and worker**: after a text job the writer stays up for `LLM_KEEP_ALIVE` seconds (0 by default; useful in CPU mode), and the worker unloads its models while the writer works. On a crowded card a cold worker or a nearly full card in the low profile restarts the engine before the scene.
 - **Pause and quiet hours**: `GEN_PAUSE` (0–20 min) unloads the models between generations; `PAUSE_FROM` / `PAUSE_TO` (HH:MM, e.g. 23:00 … 07:00, across midnight too) hold new generations; the header pause (15 min / 30 min / 1 h) holds the next one. «Skip the pause» lets a waiting job go on (`POST /api/pause`, `POST /api/pause/skip`, `POST /api/jobs/{id}/skip-pause`). A scene from the cache causes neither a pause nor an unload.
 - **Out of memory**: a job that runs out of memory unloads the models and retries once; if it fails again it stops, and a video scene falls back to the `draft` size instead of losing the whole video.
