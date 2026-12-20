@@ -11,9 +11,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import config, jobs, sysinfo  # noqa: E402
+from app import config, jobs, memory, sysinfo  # noqa: E402
 from app.engine.comfy import COMFY, EngineError  # noqa: E402
 
+# The crash logic is the same on every card: pin the high profile so P7's single-scene text-encoder pass (low / cpu on
+# an 8 GB card) does not add a COMFY.run to the counts below.
+memory.profile = lambda: memory.resolve(vram_gb=16.0, ram_gb=62.0, offload="high")
 failed = 0
 
 

@@ -334,10 +334,12 @@ async def fake_async(*a, **k):
 
 job = jobs.Job(id="j7", kind="scene", params={})
 clean_sys = dict(ram=lambda: None, process_ram=lambda pid: None, vram=lambda force=False: None, gpu_processes=lambda: {})
+# On Windows diskio.mem() reads sysinfo.ram(); clean_sys blanks it, so give the I/O watch fixed figures (same on every OS)
+fake_mem = dict(ram_total_gb=32.0, ram_used_gb=20.0, ram_free_gb=12.0, pagefile_used_gb=0.5, pagefile_total_gb=8.0)
 jobs.KEPT.clear()
 try:
     with patched(config, ENGINE="local", IO_DIR=TMP / "shoot_io"), patched(memory, profile=lambda: LOW), \
-            patched(sysinfo, **clean_sys), \
+            patched(sysinfo, **clean_sys), patched(diskio, mem=lambda: dict(fake_mem)), \
             patched(COMFY.local, proc=Proc(), work_pid=123, warm=False, model="h3", reclaimed=False, run=record_run,
                     free=fake_async, stop=fake_async, ensure=fake_async, interrupt=fake_async), \
             patched(jobs, engine=no_engine), patched(timings, watch_peaks=fake_watch):
@@ -393,7 +395,7 @@ try:
     jobs.KEPT.clear()
     # high profile: unchanged (the encoder is on the GPU, no pass, plain VAEDecode)
     with patched(config, ENGINE="local", IO_DIR=TMP / "shoot_io2"), patched(memory, profile=lambda: HIGH), \
-            patched(sysinfo, **clean_sys), \
+            patched(sysinfo, **clean_sys), patched(diskio, mem=lambda: dict(fake_mem)), \
             patched(COMFY.local, proc=Proc(), work_pid=123, warm=False, model="h3", reclaimed=False, run=record_run,
                     free=fake_async, stop=fake_async, ensure=fake_async, interrupt=fake_async), \
             patched(jobs, engine=no_engine), patched(timings, watch_peaks=fake_watch):
