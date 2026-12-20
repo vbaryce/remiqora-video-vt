@@ -432,7 +432,7 @@ H3 заранее не отмечена. При выборе H3 или Ref2VA п
 
 ![Установщик: загрузка движка и наборов, с паузой и докачкой](docs/screenshots/10-installer-download.png)
 
-**Скачать:** [Remiqora-Video-Setup-0.4.0.exe](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe) (v0.4.0, пре-релиз; суммы SHA-256 на странице [Releases](https://github.com/inikolax/remiqora-video/releases)). Эта ссылка ведёт на релиз автора. **У этого форка пока нет опубликованного релиза**: соберите установщик локально командой ниже или дождитесь релиза на форке.
+**Скачать:** [Remiqora-Video-Setup-0.4.2.exe](https://github.com/vbaryce/remiqora-video-vt/releases/download/v0.4.2/Remiqora-Video-Setup-0.4.2.exe) (v0.4.2 этого форка, для 8 ГБ видеопамяти / 32 ГБ ОЗУ: профиль памяти, паузы, веса только для чтения; SHA-256 на странице [Releases](https://github.com/vbaryce/remiqora-video-vt/releases)). Релиз автора — [v0.4.0](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe). Установщик можно собрать и локально командой ниже.
 
 `Remiqora-Video-Setup-<версия>.exe` ставится на пользователя, без прав администратора. При первом запуске мастер:
 
