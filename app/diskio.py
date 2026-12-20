@@ -6,8 +6,11 @@ Rows go to data/io/YYYYMMDD.csv (appended, flushed every second: a crash keeps t
 the scene journal (timings.record: written_mb, pagefile_peak_gb, pagefile_growth_gb) and tools/bench_memory.py prints
 the before/after table.
 
-What «page file used» means here: Windows - the commit charge that is over the physical RAM in use (commit used minus
-RAM used, never under 0): the part of the page file Windows is holding now. Another OS - the swap in use (/proc/meminfo).
+What «page file used» means here: Windows - the page file files' size in use now, from NtQuerySystemInformation
+(SystemPagefileInformation): the same figure as Task Manager / WMI Win32_PageFileUsage.CurrentUsage, None when the
+API can't tell. (The former commit used minus RAM used counted every commit page over the RAM in use, not what Windows
+put in the page file files: 21.7 GB instead of 4.06 GB on the 8 GB / 32 GB PC.) Another OS - the swap in use
+(/proc/meminfo).
 
 PagefileGuard stops a generation that starts to page out: the page file growing by PAGEFILE_GUARD_GB (default 1 GB) for
 `PagefileGuard.samples` readings in a row means the SSD is being written; jobs.shoot then interrupts the worker with a
@@ -36,8 +39,10 @@ COLUMNS = ["t", "job", "model", "written_bytes", "pagefile_used_gb", "ram_free_g
 
 # ---------- memory / page file ----------
 
-def _combine(ram: Optional[dict], commit: Optional[dict]) -> dict:
-    """Windows figures (sysinfo.ram, sysinfo.commit) into the dict mem() returns. Pure: the tests call it directly."""
+def _combine(ram: Optional[dict], commit: Optional[dict], pagefile: Optional[dict] = None) -> dict:
+    """Windows figures (sysinfo.ram, sysinfo.commit, _win_pagefile) into the dict mem() returns. Pure: the tests call
+    it directly. The page file in use comes only from the real reading (`pagefile`); without it the field stays None
+    (commit used minus RAM used was wrong). The total: the page files' own size, else the commit limit minus the RAM."""
     out: dict = {"ram_total_gb": None, "ram_used_gb": None, "ram_free_gb": None, "pagefile_used_gb": None,
                  "pagefile_total_gb": None}
     if ram:
@@ -46,9 +51,75 @@ def _combine(ram: Optional[dict], commit: Optional[dict]) -> dict:
             out["ram_free_gb"] = round(max(0.0, float(ram["total"]) - float(ram["used"])), 1)
     if commit:
         out["pagefile_total_gb"] = commit.get("pagefile")
-        if commit.get("used") is not None and ram and ram.get("used") is not None:
-            out["pagefile_used_gb"] = round(max(0.0, float(commit["used"]) - float(ram["used"])), 1)
+    if pagefile:
+        if pagefile.get("used_gb") is not None:
+            out["pagefile_used_gb"] = round(float(pagefile["used_gb"]), 2)
+        if pagefile.get("total_gb") is not None:
+            out["pagefile_total_gb"] = round(float(pagefile["total_gb"]), 1)
     return out
+
+
+# ---------- Windows page file in use (NtQuerySystemInformation) ----------
+_PAGE_SIZE = 4096   # the page file figures come in pages (4 KiB on x64 / ARM64 Windows)
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort), ("Buffer", ctypes.c_void_p)]
+
+
+class _PagefileEntry(ctypes.Structure):
+    # SYSTEM_PAGEFILE_INFORMATION: one entry per page file file (pagefile.sys on several drives)
+    _fields_ = [("NextEntryOffset", ctypes.c_uint32), ("TotalSize", ctypes.c_uint32), ("TotalInUse", ctypes.c_uint32),
+                ("PeakUsage", ctypes.c_uint32), ("PageFileName", _UnicodeString)]
+
+
+def _pagefile_gb(entries, page_size: int = _PAGE_SIZE) -> dict:
+    """Raw (TotalSize, TotalInUse, PeakUsage) page counts of one or more page files into GB (used, total, peak)."""
+    total = sum(int(e[0]) for e in entries)
+    used = sum(int(e[1]) for e in entries)
+    peak = sum(int(e[2]) for e in entries)
+    return {"used_gb": round(used * page_size / GB, 2), "total_gb": round(total * page_size / GB, 1),
+            "peak_gb": round(peak * page_size / GB, 2)}
+
+
+def _pagefile_entries(raw: bytes) -> list[tuple[int, int, int]]:
+    """Walk the SYSTEM_PAGEFILE_INFORMATION entries of a buffer (NextEntryOffset chain) -> [(total, in_use, peak)]."""
+    out: list[tuple[int, int, int]] = []
+    off, size = 0, ctypes.sizeof(_PagefileEntry)
+    while off + size <= len(raw):
+        e = _PagefileEntry.from_buffer_copy(raw, off)
+        out.append((int(e.TotalSize), int(e.TotalInUse), int(e.PeakUsage)))
+        step = int(e.NextEntryOffset)
+        if step <= 0:
+            break
+        off += step
+    return out
+
+
+def _win_pagefile() -> Optional[dict]:
+    """The page file in use on Windows: the page file files' TotalInUse, like Task Manager / WMI
+    Win32_PageFileUsage.CurrentUsage -> {"used_gb", "total_gb", "peak_gb"}. None on another OS or if the API fails."""
+    if sys.platform != "win32":
+        return None
+    try:
+        fn = ctypes.WinDLL("ntdll").NtQuerySystemInformation
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+        size = 8192
+        for _ in range(8):
+            buf = ctypes.create_string_buffer(size)
+            ret = ctypes.c_ulong(0)
+            st = fn(18, buf, size, ctypes.byref(ret)) & 0xFFFFFFFF   # 18 = SystemPagefileInformation
+            if st == 0xC0000004:   # STATUS_INFO_LENGTH_MISMATCH: the buffer was too small
+                size = max(size * 2, int(ret.value) + 1024)
+                continue
+            if st != 0:
+                return None
+            entries = _pagefile_entries(buf.raw[:int(ret.value) or size])
+            return _pagefile_gb(entries) if entries else None
+    except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
+        return None
+    return None
 
 
 def _linux_mem(path: str = "/proc/meminfo") -> dict:
@@ -85,7 +156,7 @@ def mem() -> dict:
     """RAM and page file in use now, GB: {"ram_total_gb", "ram_used_gb", "ram_free_gb", "pagefile_used_gb",
     "pagefile_total_gb"}; None where this system can't tell."""
     if sys.platform == "win32":
-        return _combine(sysinfo.ram(), sysinfo.commit())
+        return _combine(sysinfo.ram(), sysinfo.commit(), _win_pagefile())
     return _linux_mem()
 
 

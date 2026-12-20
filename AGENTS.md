@@ -194,7 +194,9 @@ by git). Check each item and tick it in `CHECKLIST.md`:
     (`data\h3worker.log`) must say `memory profile low ... weights mmap read-only + assign`
     and must not show `ro mmap: ... ComfyUI's loader`. A single scene and a retake must
     work without the encoder and the UNET sharing the RAM (the log loads CLIP, then
-    RemiqoraUnload, then the UNET). Stop a scene with «Остановить» during the load: no
+    RemiqoraUnload, then the UNET). Measured on the owner's PC (2026-12-20, RTX 3070 8 GB /
+    32 GB): page file flat at 4.85 GB during the 8 sampling steps, +0.5 GB once at the VAE
+    decode, worker wrote 4.8 MB. Stop a scene with «Остановить» during the load: no
     window remains with the guard's message. If any model fails or gives a visibly
     different picture with the read-only loader, retry with `WEIGHTS_MMAP=off` in `.env`,
     note which model, and report it. If tile seams appear at the decode, retry with

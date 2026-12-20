@@ -123,23 +123,28 @@ cd frontend && npm ci && npm run build
 
 ---
 
-## Lot P7 — anti-usure SSD (page file) — implémenté, à valider sur le PC Windows
+## Lot P7 — anti-usure SSD (page file) — implémenté, mesuré sur le PC réel (RTX 3070 8 Go / 32 Go, 2026-12-20)
 
 Fait et vérifié ici (sans GPU ni Windows) :
 
 - [x] `app/diskio.py` : compteurs d'E/S disque, page file, RAM, VRAM, température, steps/s ; CSV 1 ligne/s dans `data\io\YYYYMMDD.csv` ; résumé dans le journal des scènes ; garde-fou page file (`PAGEFILE_GUARD_GB`).
 - [x] `app/engine/h3mmap.py` + `h3worker.py` : `.safetensors` mappés en lecture seule (`mmap.ACCESS_READ`) et assignés (`assign=True`) en `low`/`cpu` (`WEIGHTS_MMAP=auto`) ; repli sur le chargeur du cœur ; `high` inchangé.
 - [x] `--disable-pinned-memory` passé par les profils `low`/`cpu` ; `--no-mmap` retiré de l'écrivain CPU.
+- [x] 2026-12-20, mesuré sur le PC réel (installation `H:` liée au worktree, H3 brouillon 5 s) : page file lu par `NtQuerySystemInformation` (plus de `commit − RAM`) ; encodeur texte et VAE aussi en `assign=True` ; `RemiqoraUnload` libère aussi le CPU (`mm.free_memory(1e30, cpu)` : `unload_all_models()` du cœur ne parcourt que les GPU) et le worker vide le cache de l'exécuteur après une passe encodeur (l'objet CLIP en cache gardait l'encodeur vivant) ; `MIMALLOC_PURGE_DELAY=0` / `MIMALLOC_PURGE_DECOMMITS=1` dans le worker (la mémoire torch libérée revient au système) ; `process_ram` = mémoire privée seule.
+- [x] Mesure réelle avant / après : avant +2,06 Go de page file et pic commit 63,8 Go (745,7 s) ; après : page file plat à 4,84–4,86 Go pendant les 8 étapes, +0,49 Go au total (une fois, au décodage VAE), pic commit 50,2 / 70,4 Go, worker écrit 4,8 Mo, pic VRAM 6,8 Go, 857,3 s, garde-fou 1 Go actif non déclenché.
 - [x] Passe encodeur par scène (`jobs._encode_scene_ahead`) pour une scène H3 seule / un retake ; `KEPT` vidé à l'arrêt du worker ; `--disable-pinned-memory` et `VAEDecodeTiled` (H3, WAN) en `low`/`cpu`.
 - [x] Tests auto : `tools/test_diskio.py` (nouveau), `test_memory.py`, `test_hybrid.py`, `test_p2llm.py`, `test_p4.py` mis à jour — tous `all ok`.
 - [x] `tools/bench_memory.py` : octets écrits, page file (pic, croissance), température, `data\bench_memory.csv`, cibles avant/après.
 - [x] Aide RU/EN, réglages, `.env.example`, README, AGENTS.md, PLAN.md mis à jour ; frontend et installeur Windows reconstruits.
 
-À faire par l'utilisateur sur son PC (Windows, RTX, 8 Go / 32 Go) :
+Validé sur le PC réel de l'utilisateur (Windows, RTX 3070 8 Go / 32 Go, 2026-12-20, installation `H:` liée au worktree) :
 
-- [ ] `tools\test_diskio.py` et les autres tests auto : `all ok`.
-- [ ] Une scène H3 brouillon en `low` : `data\io\YYYYMMDD.csv` — `written_bytes` final ≈ mp4 + journaux (quelques Mo), `pagefile_used_gb` plat ; `data\h3worker.log` montre `weights mmap read-only + assign` et aucune ligne `ro mmap: ... ComfyUI's loader`.
-- [ ] `tools\bench_memory.py --model h3 --quality draft --seconds 5` avant/après (ou `data\scene_log.jsonl` : `written_mb`, `pagefile_peak_gb`, `pagefile_growth_gb`) ; noter les chiffres et les secondes par scène.
-- [ ] Scène seule, retake, continuation, Ref2VA, LTX 2.5 / 2.3, WAN, Krea 2, FLUX.2 : pas de crash ni d'image différente ; sinon `WEIGHTS_MMAP=off` / `TILED_DECODE=off` et rapporter.
+- [x] `tools\test_diskio.py` et les autres tests auto (`test_memory`, `test_p4`, `test_hybrid`, `test_p2llm`) : `all ok`.
+- [x] Une scène H3 brouillon en `low` : `data\io\20261220.csv` — `written_bytes` final 4,8 Mo (mp4 2,2 Mo + journaux), `pagefile_used_gb` plat à 4,84–4,86 Go pendant les 8 étapes puis 5,37 Go (+0,49 Go) au décodage VAE ; `data\h3worker.log` montre `weights mmap read-only + assign (UNET, text encoder, VAE)` et aucune ligne `ro mmap: ... ComfyUI's loader` ; l'encodeur (14,6 Go) est déchargé avant l'UNET (`[remiqora] models unloaded after the pass ahead`).
+- [x] `tools\bench_memory.py --model h3 --quality draft --seconds 5` avant/après : chiffres ci-dessus (et `data\scene_log.jsonl` : `written_mb` 4.8, `pagefile_peak_gb` 5.37, `pagefile_growth_gb` 0.5).
+
+Reste à vérifier :
+
+- [ ] Scène seule, retake, continuation, Ref2VA, LTX 2.5 / 2.3, WAN, Krea 2, FLUX.2 : pas encore réessayés après le correctif du 2026-12-20 ; sinon `WEIGHTS_MMAP=off` / `TILED_DECODE=off` et rapporter.
 - [ ] Profil `high` (16 Go / 62 Go) : comportement identique à avant.
-- [ ] Ensuite seulement : commit Git + release GitHub, puis essai éventuel d'un page file plus petit côté Windows (jamais par l'application).
+- [ ] Ensuite seulement : push Git + release GitHub (commit local fait), puis essai éventuel d'un page file plus petit côté Windows (jamais par l'application).

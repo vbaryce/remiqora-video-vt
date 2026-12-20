@@ -57,11 +57,28 @@ GOOD = {"9": {"gifs": [{"filename": "a.mp4", "subfolder": "", "type": "output"},
 # ---------------------------------------------------------------------------------------------------------------
 print("diskio: Windows figures (RAM, commit, page file in use)")
 c = diskio._combine({"total": 32.0, "used": 20.0}, {"used": 24.0, "pagefile": 8.0, "limit": 40.0, "avail": 16.0})
-ok(c["ram_free_gb"] == 12.0 and c["pagefile_used_gb"] == 4.0 and c["pagefile_total_gb"] == 8.0,
-   "page file used = commit used - RAM used (4 GB), RAM free 12 GB, page file 8 GB")
-c = diskio._combine({"total": 32.0, "used": 20.0}, {"used": 18.0, "pagefile": 8.0})
-ok(c["pagefile_used_gb"] == 0.0, "commit under the RAM in use: page file used 0 (never negative)")
+ok(c["ram_free_gb"] == 12.0 and c["pagefile_used_gb"] is None and c["pagefile_total_gb"] == 8.0,
+   "RAM free 12 GB, page file total 8 GB; without the real reading the page file used stays None (no commit - RAM guess)")
+c = diskio._combine({"total": 32.0, "used": 20.0}, {"used": 18.0, "pagefile": 8.0}, {"used_gb": 4.06, "total_gb": 40.0})
+ok(c["pagefile_used_gb"] == 4.06 and c["pagefile_total_gb"] == 40.0,
+   "real page file reading (NtQuerySystemInformation): 4.06 GB in use of 40 GB; commit under the RAM is no longer used")
 ok(diskio._combine(None, None)["pagefile_used_gb"] is None, "no readings: None, no guess")
+pg = diskio._pagefile_gb([(10240000, 1038607, 1184357)])
+ok(pg["total_gb"] == 39.1 and pg["used_gb"] == 3.96 and pg["peak_gb"] == 4.52,
+   "page file entry of this PC (4 KiB pages, I: file): total 39.1 GB, in use 3.96 GB, peak 4.52 GB (WMI: 4057 MB in use)")
+pg2 = diskio._pagefile_gb([(1000, 100, 200), (500, 50, 60)])
+ok(pg2["used_gb"] == round(150 * 4096 / diskio.GB, 2) and pg2["total_gb"] == round(1500 * 4096 / diskio.GB, 1),
+   "several page file files: their entries are summed")
+if sys.platform == "win32":
+    pf = diskio._win_pagefile()
+    ok(pf is None or (pf["total_gb"] > 0 and 0.0 <= pf["used_gb"] <= pf["total_gb"] + 0.01
+                      and pf["peak_gb"] >= pf["used_gb"] - 0.01),
+       f"this Windows PC: NtQuerySystemInformation gives the page file in use ({None if pf is None else pf['used_gb']} GB "
+       f"of {None if pf is None else pf['total_gb']} GB)")
+    mm = diskio.mem()
+    ok(mm.get("ram_total_gb") and mm["ram_total_gb"] > 0 and (mm.get("pagefile_used_gb") is None or isinstance(mm["pagefile_used_gb"], float))
+       and (pf is None or mm.get("pagefile_used_gb") == pf["used_gb"]),
+       f"mem() on this PC: RAM {mm.get('ram_used_gb')} / {mm.get('ram_total_gb')} GB, page file in use {mm.get('pagefile_used_gb')} GB")
 
 memfake = TMP / "meminfo"
 memfake.write_text("MemTotal:       33554432 kB\nMemFree:         1048576 kB\nMemAvailable:   12582912 kB\n"
@@ -475,18 +492,39 @@ finally:
 print("the wiring (worker, profiles, docs sources)")
 h3 = (ROOT / "app/engine/h3worker.py").read_text(encoding="utf-8")
 mm = (ROOT / "app/engine/h3mmap.py").read_text(encoding="utf-8")
-ok('_RO_MMAP = bool(_mem.get("ro_mmap")) and not mm.aimdo_enabled' in h3, "h3worker: the read-only loader follows ro_mmap, off when aimdo is on")
+ok('_RO_MMAP = bool(_mem.get("ro_mmap")) and not comfy.memory_management.aimdo_enabled' in h3,
+   "h3worker: the read-only loader follows ro_mmap, off when aimdo is on (the flag lives in comfy.memory_management)")
 ok("_h3mmap.load_torch_file(ckpt, torch, return_metadata=return_metadata)" in h3,
    "h3worker: comfy.utils.load_torch_file wrapped by the read-only mapping")
 ok("except (_h3mmap.BadFile, OSError) as e:" in h3 and "_load_torch_file_core(ckpt," in h3,
    "h3worker: anything unusual falls back to ComfyUI's own loader")
 ok("assign = True" in h3 and "BaseModel.load_model_weights = _load_model_weights_assign" in h3,
    "h3worker: the diffusion model gets assign=True (the mapped tensors ARE the weights, no copy)")
+ok("_csd.CLIP.load_sd = _ro_clip_load_sd" in h3 and "can_assign_sd = True" in h3
+   and "_csd.VAE.__init__ = _ro_vae_init" in h3 and "torch.nn.Module.load_state_dict = _assign_load_state_dict" in h3,
+   "h3worker: the text encoder (can_assign_sd) and the VAE get assign=True for our read-only state dicts")
+ok("any(getattr(t, \"_remiqora_ro\", False) for t in sd.values())" in h3,
+   "h3worker: only state dicts made of our read-only mapping get assign=True (other loads keep the core's path)")
+h3n = (ROOT / "app/engine/h3nodes.py").read_text(encoding="utf-8")
+ok('mm.free_memory(1e30, torch.device("cpu"))' in h3n,
+   "h3nodes RemiqoraUnload: the CPU text encoder is unloaded too (the core's unload_all_models() walks the GPU devices only)")
+ok('n.get("class_type") == "RemiqoraUnload"' in h3 and "EXECUTOR.reset()" in h3.split("def run(", 1)[1].split("def main_loop", 1)[0],
+   "h3worker: after a pass-ahead graph the executor cache is reset (its cached CLIP object held the text encoder alive)")
+ok('mm.free_memory(1e30, torch.device("cpu"))' in h3, "h3worker free: CPU models unloaded too")
+dio_src = (ROOT / "app/diskio.py").read_text(encoding="utf-8")
+ok("NtQuerySystemInformation" in dio_src and "_win_pagefile()" in dio_src and 'float(commit["used"]) - float(ram["used"])' not in dio_src,
+   "diskio: Windows page file in use from the real API (SystemPagefileInformation), not commit minus RAM")
 ok("import torch" not in mm.split("def parse_header", 1)[0], "h3mmap.py imports no torch at module level (testable without it)")
 ok("mmap.ACCESS_READ" in mm and "frombuffer" in mm, "h3mmap: read-only mmap + frombuffer")
 worker_py = (ROOT / "app/engine/worker.py").read_text(encoding="utf-8")
 ok('"ro_mmap": bool(mem.get("ro_mmap"))' in worker_py and "memory.signature(mem)" in worker_py,
    "worker.py sends ro_mmap to the worker and keeps the profile signature (a change restarts it)")
+ok('env.setdefault("MIMALLOC_PURGE_DELAY", "0")' in worker_py and 'env.setdefault("MIMALLOC_PURGE_DECOMMITS", "1")' in worker_py
+   and 'if sys.platform == "win32":' in worker_py,
+   "worker.py: mimalloc purge delay 0 + decommits in the worker's environment (freed torch CPU memory goes back to the OS)")
+sys_src = (ROOT / "app/sysinfo.py").read_text(encoding="utf-8")
+ok("pm.PrivateUsage / GB" in sys_src and "max(pm.PrivateUsage, pm.WorkingSetSize)" not in sys_src,
+   "sysinfo.process_ram: private memory only (the clean mapped weight pages are not held RAM)")
 ok(LOW["ro_mmap"] and CPU["ro_mmap"] and not HIGH["ro_mmap"], "ro_mmap: low and cpu on, high off")
 ok(not memory.load_check(21.0, HIGH, {"used": 1.0, "total": 16.0}, {"limit": 64.0, "avail": 45.0})["ok"]
    and memory.load_check(21.0, LOW, {"used": 1.0, "total": 8.0}, {"limit": 64.0, "avail": 30.0})["ok"],

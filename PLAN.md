@@ -257,7 +257,8 @@ Objectif : pendant une génération, le worker ne doit plus écrire dans le page
 - **A — poids en lecture seule (`app/engine/h3mmap.py`, `h3worker.py`)** : en `low` et `cpu` (`WEIGHTS_MMAP=auto`),
   les `.safetensors` sont mappés avec `mmap.ACCESS_READ` (pages propres, sans copie, un mapping par fichier partagé
   entre les tenseurs) et le modèle de diffusion reçoit `assign=True` : les paramètres **sont** les tenseurs mappés
-  (les couches quantifiées int8 convrot / fp8 gardent aussi le tenseur mappé). Plus de commit 2×, plus de copie
+  (les couches quantifiées int8 convrot / fp8 gardent aussi le tenseur mappé). L'encodeur texte (`CLIP.load_sd`,
+  `can_assign_sd`) et le VAE (`VAE.__init__`, `load_state_dict` forcé `assign=True`) reçoivent aussi les tenseurs mappés. Plus de commit 2×, plus de copie
   anonyme. Tout fichier inhabituel (en-tête, dtype) retombe sur le chargeur du cœur. `WEIGHTS_MMAP=off` = ancien
   chargeur. La garde de chargement (`memory.load_check`) demande désormais 1× la taille + réserve (23,6 Go pour H3
   sur 32 Go) en `ro_mmap`, 2× (47 Go) en `high`.
@@ -278,14 +279,39 @@ Objectif : pendant une génération, le worker ne doit plus écrire dans le page
 - **F — hors ligne** : pas de nouvelle quantification dans ce lot (les poids int8 convrot actuels se chargent déjà
   en lecture seule) ; les journaux restent bornés (500 lignes de scène, 120 lignes de timings, un JSON par réponse
   LLM en cache).
+- **G — déchargement réel de l'encodeur et mémoire rendue au système (mesure réelle du 2026-12-20)** : en `low`,
+  `unload_all_models()` du cœur ne parcourt que les GPU (`get_all_torch_devices`) : l'encodeur texte sur CPU restait
+  chargé (14,6 Go mappés résidents) pendant le chargement et tout l'échantillonnage de l'UNET (21 Go) → pression RAM,
+  pages privées sales écrites dans le page file (+1,1 Go au premier pas). `RemiqoraUnload` libère aussi le CPU
+  (`mm.free_memory(1e30, torch.device("cpu"))`) et le worker remet le cache de l'exécuteur à zéro après une passe
+  encodeur (l'objet CLIP en cache gardait le modèle vivant) ; `app/engine/worker.py` lance le worker avec
+  `MIMALLOC_PURGE_DELAY=0` et `MIMALLOC_PURGE_DECOMMITS=1` (la mémoire CPU libérée par torch revient tout de suite au
+  système au lieu de rester dans mimalloc) ; `sysinfo.process_ram` lit la mémoire privée seule (plus le working set,
+  qui comptait les pages mappées propres).
 
 Critères d'acceptation (à vérifier sur le PC Windows 8 Go / 32 Go, voir AGENTS.md étape 3 point 11) : octets écrits
 ≈ taille de la vidéo + journaux ; page file quasi plat pendant la scène ; image identique ; pas de baisse de vitesse
 non signalée. `high` (16 Go / 62 Go) reste sur l'ancien chargeur, le `VAEDecode` simple et sans passe encodeur par
 scène.
 
+Mesures réelles (2026-12-20, PC de l'utilisateur : RTX 3070 Laptop 8 Go / 32 Go, `low`, H3 brouillon 5 s, installation
+réelle `H:` liée au worktree, `tools/bench_memory.py` ; `data/bench_memory_run1_noguard.csv` et `data/bench_memory.csv`) :
+
+| | avant (ancien code, garde-fou coupé) | après (garde-fou 1 Go actif) |
+| --- | ---: | ---: |
+| durée | 745,7 s | 857,3 s (~63–65 s/it) |
+| pic VRAM | 6,9 Go | 6,8 Go |
+| octets écrits par le worker | 5,0 Mo | 4,8 Mo (vidéo 2,2 Mo) |
+| page file : pic / croissance | 6,61 Go / **+2,06 Go** (2 paliers pendant l'échantillonnage) | 5,37 Go / **+0,49 Go** (une fois, au décodage VAE) |
+| page file pendant les 8 étapes | +1,06 Go au pas 1→2 | **plat à 4,84–4,86 Go** |
+| pic commit | 63,8 Go | 50,2 Go / 70,4 Go |
+| mémoire privée du worker (échantillonnage) | 9,4 Go (pic 16,6 Go) | 7,0–7,1 Go (dont ~4 Go de VRAM comptée dans le commit par WDDM) |
+
+Le garde-fou ne s'est pas déclenché. La VRAM et la construction du VAE (tenseurs vides fp32 avant `assign=True`, ~10 Go
+de commit transitoire, jamais écrits) comptent dans `PrivateUsage` sous Windows : c'est le pic « worker RAM » du banc.
+
 Fichiers : ajoutés `app/diskio.py`, `app/engine/h3mmap.py`, `tools/test_diskio.py` ; modifiés `app/config.py`,
-`app/memory.py`, `app/jobs.py`, `app/timings.py`, `app/pauses.py`, `app/engine/h3worker.py`, `app/engine/worker.py`,
-`app/engine/graphs.py`, `app/engine/other_graphs.py`, `tools/bench_memory.py`, tests (`test_memory.py`,
+`app/memory.py`, `app/jobs.py`, `app/timings.py`, `app/pauses.py`, `app/sysinfo.py`, `app/engine/h3worker.py`,
+`app/engine/h3nodes.py`, `app/engine/worker.py`, `app/engine/graphs.py`, `app/engine/other_graphs.py`, `tools/bench_memory.py`, tests (`test_memory.py`,
 `test_p2llm.py`, `test_hybrid.py`, `test_p4.py`), `.env.example`, `AGENTS.md`, `README*.md`, `CHECKLIST.md`, aide et
 réglages de l'interface (`help*.ts`, `settings.ts`, `SettingsGeneral.vue`).
