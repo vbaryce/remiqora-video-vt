@@ -430,7 +430,7 @@ Profiles: **Minimum** (the writer and LTX 2.3, ~51 GB, no Hugging Face token nee
 
 ![The installer: downloading the engine and the sets, with pause and resume](docs/screenshots/en/10-installer-download.png)
 
-**Download:** [Remiqora-Video-Setup-0.4.2.exe](https://github.com/vbaryce/remiqora-video-vt/releases/download/v0.4.2/Remiqora-Video-Setup-0.4.2.exe) (v0.4.2 of this fork, for 8 GB VRAM / 32 GB RAM: memory profile, pauses, read-only weights; SHA-256 on the [Releases](https://github.com/vbaryce/remiqora-video-vt/releases) page). The upstream release is [v0.4.0](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe). You can also build the installer locally with the command below.
+**Download:** the [Release](Release) folder of this repository holds the v0.4.2 installer of this fork (for 8 GB VRAM / 32 GB RAM: memory profile, pauses, read-only weights), split in two parts because GitHub refuses files over 100 MB: `Remiqora-Video-Setup-0.4.2.exe.001` and `.002`. Join them and check the SHA-256 as described in [Release/README.md](Release/README.md). The upstream release is [v0.4.0](https://github.com/inikolax/remiqora-video/releases/download/v0.4.0/Remiqora-Video-Setup-0.4.0.exe). You can also build the installer locally with the command below.
 
 `Remiqora-Video-Setup-<version>.exe` installs per user, without administrator rights. On the first start the wizard:
 
